@@ -84,6 +84,8 @@ class ReviewCoverage(StrictModel):
     reason: str | None = Field(default=None, max_length=100)
     selection: str | None = Field(default=None, max_length=200)
     graph_status: str | None = Field(default=None, max_length=40)
+    reported_findings: int | None = Field(default=None, ge=0, le=1000)
+    omitted_findings: int = Field(default=0, ge=0)
 
 
 class ScanRequest(StrictModel):

@@ -53,3 +53,19 @@ def test_scanner_ledger_describes_acquired_snapshot_without_claiming_ai_read():
     assert all(item.outcome is CoverageFileOutcome.snapshot_acquired
                for item in coverage.files)
     assert coverage.read_files == []
+
+
+def test_scanner_ledger_records_bounded_finding_output():
+    coverage = scanner_coverage(
+        "a" * 40,
+        frozenset({"app.py"}),
+        reported_findings=500,
+        omitted_findings=189,
+    )
+    payload = coverage_payload(coverage)
+
+    assert coverage.status is CoverageStatus.complete
+    assert coverage.reason == "finding_limit"
+    assert coverage.scanner_stages["findings_output"] == "truncated"
+    assert payload["summary"]["reported_findings"] == 500
+    assert payload["summary"]["omitted_findings"] == 189
