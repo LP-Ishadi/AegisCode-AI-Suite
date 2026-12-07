@@ -392,7 +392,11 @@ def test_pipeline_passes_scanner_findings_to_automated_review():
     snapshot.fetch_into = fetch_into
     scanners = MagicMock()
     scanners.scan = AsyncMock(
-        return_value=ScanResult(findings=[finding], engine_version="scanner-suite-test")
+        return_value=ScanResult(
+            findings=[finding],
+            findings_omitted=12,
+            engine_version="scanner-suite-test",
+        )
     )
     source_provider = MagicMock()
     source_provider.fetch = AsyncMock(return_value=source)
@@ -422,4 +426,8 @@ def test_pipeline_passes_scanner_findings_to_automated_review():
         result = asyncio.run(pipeline.run(meta))
     engine.analyze.assert_awaited_once_with(meta, source, [finding], graph_result=None)
     assert result.findings == [finding]
+    assert result.review_mode is ReviewMode.automated
+    assert result.findings_omitted == 12
+    assert result.coverage[0].reason == "finding_limit"
+    assert result.coverage[0].scanner_stages["findings_output"] == "truncated"
     assert result.engine_version == "scanner-suite-test+openai-context/test-model"
