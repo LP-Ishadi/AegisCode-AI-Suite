@@ -96,7 +96,12 @@ class ScannerPipeline:
         findings = list(result.findings)
         engine_version = result.engine_version
         review_mode = ReviewMode.scanner_only
-        coverage = [scanner_coverage(metadata.commit_sha, snapshot.paths)]
+        coverage = [scanner_coverage(
+            metadata.commit_sha,
+            snapshot.paths,
+            reported_findings=len(result.findings),
+            omitted_findings=result.findings_omitted,
+        )]
         if settings.ai_scanning_enabled:
             repo = await asyncio.to_thread(self.authorize, metadata)
             if repo.get("ai_scan_enabled") is True:
@@ -119,4 +124,5 @@ class ScannerPipeline:
             findings=findings, engine_version=engine_version,
             review_mode=review_mode, coverage=coverage,
             context_graph=graph_result,
+            findings_omitted=result.findings_omitted,
         )

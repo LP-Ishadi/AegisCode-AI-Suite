@@ -14,6 +14,7 @@ from app.services.redaction import redact
 from app.services.repository_snapshot import Snapshot
 
 OUTPUT_LIMIT = 8_000_000
+MAX_FINDINGS = 500
 RULES = Path("/opt/aegis/rules/aegis.yaml")
 SAFE_ID = re.compile(r"[^A-Za-z0-9_.:-]+")
 FROM_LINE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", re.IGNORECASE)
@@ -21,6 +22,13 @@ IMAGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,254}$")
 PUBLIC_REGISTRIES = {"docker.io", "index.docker.io", "ghcr.io", "quay.io", "registry.k8s.io"}
 SCRATCH_ROOT = Path("/cache")
 TRIVY_LOCK = asyncio.Lock()
+SEVERITY_ORDER = {
+    Severity.critical: 0,
+    Severity.high: 1,
+    Severity.medium: 2,
+    Severity.low: 3,
+    Severity.info: 4,
+}
 
 
 def allowed_image_reference(reference: str) -> bool:
@@ -70,6 +78,29 @@ def finding(rule: str, path: str, line: int, level: str, message: str) -> Findin
         severity=severity(level),
         message=redact(message)[:8000],
     )
+
+
+def finding_priority(item: Finding) -> tuple:
+    return (
+        SEVERITY_ORDER[item.severity],
+        item.file_path,
+        item.line,
+        item.rule_id,
+        item.message,
+    )
+
+
+def bounded_findings(findings: list[Finding]) -> tuple[list[Finding], int]:
+    """Deduplicate, order deterministically by risk, and bound persisted output."""
+    unique: dict[tuple[str, str, int], Finding] = {}
+    for item in findings:
+        key = (item.rule_id, item.file_path, item.line)
+        current = unique.get(key)
+        if current is None or finding_priority(item) < finding_priority(current):
+            unique[key] = item
+    ordered = sorted(unique.values(), key=finding_priority)
+    omitted = max(0, len(ordered) - MAX_FINDINGS)
+    return ordered[:MAX_FINDINGS], omitted
 
 
 @lru_cache(maxsize=1)
@@ -369,9 +400,9 @@ class ScannerSuite:
                 )
         except (KeyError, TypeError, ValueError):
             raise AdapterError("scanner_unavailable") from None
-        if len(findings) > 500:
-            raise AdapterError("scanner_unavailable")
-        unique = {(f.rule_id, f.file_path, f.line): f for f in findings}
+        retained, omitted = bounded_findings(findings)
         return ScanResult(
-            findings=list(unique.values()), engine_version="semgrep+trivy+trufflehog/v1"
+            findings=retained,
+            findings_omitted=omitted,
+            engine_version="semgrep+trivy+trufflehog/v1",
         )

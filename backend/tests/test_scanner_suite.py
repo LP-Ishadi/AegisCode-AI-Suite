@@ -9,11 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.models.dispatch import ScanMetadata, ScanResult
+from app.models.schemas import Finding, Severity
 from app.services.adapter_errors import AdapterError
 from app.services.repository_snapshot import RepositorySnapshotProvider, Snapshot
 from app.services.scan_pipeline import ScannerPipeline
 from app.services.scanner_suite import (
     ScannerSuite,
+    bounded_findings,
     image_references,
     parse_semgrep,
     parse_trivy_image,
@@ -168,6 +170,29 @@ class ScannerTests(unittest.TestCase):
         (self.root / "Dockerfile").write_text("FROM ghcr.io/example/app:1\n")
         self.assertEqual(image_references(self.snapshot)[0][2], "ghcr.io/example/app:1")
 
+    def test_findings_are_deduplicated_and_bounded_by_severity(self):
+        findings = [
+            Finding(
+                rule_id=f"rule-{number}",
+                file_path="app.py",
+                line=number + 1,
+                severity="low",
+                message="Low priority finding.",
+            )
+            for number in range(501)
+        ]
+        critical = findings[-1].model_copy(
+            update={"severity": Severity.critical, "message": "Critical finding."}
+        )
+        duplicate = findings[0].model_copy(update={"severity": Severity.info})
+
+        retained, omitted = bounded_findings([*findings, duplicate, critical])
+
+        self.assertEqual(len(retained), 500)
+        self.assertEqual(omitted, 1)
+        self.assertEqual(retained[0], critical)
+        self.assertEqual(len({(item.rule_id, item.file_path, item.line) for item in retained}), 500)
+
     def test_repository_semgrep_ignore_fails_scan(self):
         (self.root / ".semgrepignore").write_text("**/*\n")
         snapshot = Snapshot(self.root, self.snapshot.paths | {".semgrepignore"}, "a" * 40)
@@ -223,6 +248,44 @@ class ScannerTests(unittest.TestCase):
             result = asyncio.run(pipeline.run(metadata))
         self.assertEqual(result.engine_version, "scanner-suite-test")
         self.assertFalse(roots[0].exists())
+
+    def test_scanner_pipeline_records_omitted_finding_count(self):
+        metadata = ScanMetadata.model_construct(commit_sha="a" * 40)
+        finding = Finding(
+            rule_id="test-rule",
+            file_path="app.py",
+            line=1,
+            severity="high",
+            message="Test finding.",
+        )
+
+        class FakeSnapshot:
+            async def fetch_into(self, metadata, root):
+                return Snapshot(root, frozenset({"app.py"}), metadata.commit_sha)
+
+        class FakeScanners:
+            async def scan(self, snapshot):
+                return ScanResult(
+                    findings=[finding],
+                    findings_omitted=12,
+                    engine_version="scanner-suite-test",
+                )
+
+        pipeline = ScannerPipeline(
+            snapshot=FakeSnapshot(), scanners=FakeScanners(), source=object(), engine=object()
+        )
+        with patch(
+            "app.services.scan_pipeline.get_settings",
+            return_value=SimpleNamespace(
+                ai_scanning_enabled=False, openai_api_key=None, scanner_service_url=None
+            ),
+        ):
+            result = asyncio.run(pipeline.run(metadata))
+
+        self.assertEqual(result.findings_omitted, 12)
+        self.assertEqual(result.coverage[0].reported_findings, 1)
+        self.assertEqual(result.coverage[0].omitted_findings, 12)
+        self.assertEqual(result.coverage[0].reason, "finding_limit")
 
 
 if __name__ == "__main__":

@@ -145,6 +145,7 @@ class SourceBundle(StrictModel):
 
 class ScanResult(StrictModel):
     findings: list[Finding] = Field(max_length=1000)
+    findings_omitted: int = Field(default=0, ge=0)
     engine_version: str = Field(min_length=1, max_length=100)
     review_mode: ReviewMode = ReviewMode.scanner_only
     coverage: list[ReviewCoverage] = Field(default_factory=list, max_length=2)
