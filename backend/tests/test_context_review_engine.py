@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +12,7 @@ from app.models.dispatch import ScanMetadata, ScanResult, SourceBundle
 from app.models.schemas import CoverageStatus, Finding, ReviewCoverage, ReviewMode
 from app.services.adapter_errors import AdapterError
 from app.services.ai_providers import selected_provider
-from app.services.context_review_engine import ContextReviewEngine
+from app.services.context_review_engine import ContextReviewEngine, compact_groq_request
 from app.services.manual_review import RepositoryTools, prepared_prompt, prompt
 from app.services.repository_snapshot import Snapshot
 from app.services.review_evidence import scanner_evidence
@@ -62,6 +63,28 @@ def fake_chat_client(replies):
     return client
 
 
+def fake_groq_client(tool_name="read_file", arguments=None, final=None):
+    arguments = arguments or {"path": "app/auth.py"}
+    final = final or '{"kind":"final","findings":[]}'
+    tool_call = SimpleNamespace(function=SimpleNamespace(
+        name=tool_name, arguments=json.dumps(arguments)
+    ))
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(side_effect=[
+        SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="tool_calls",
+            message=SimpleNamespace(content=None, tool_calls=[tool_call]),
+        )]),
+        SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="stop",
+            message=SimpleNamespace(content=final, tool_calls=None),
+        )]),
+    ])
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    return client
+
+
 def review_fixture():
     meta = metadata()
     source = SourceBundle.model_construct(commit_sha=meta.commit_sha, diff="[]", local_findings=[])
@@ -77,13 +100,10 @@ def review_fixture():
     return meta, source, tools, request
 
 
-@pytest.mark.parametrize("name", ["groq", "ollama"])
-def test_chat_providers_use_shared_tool_and_validation_loop(name):
+def test_ollama_uses_json_tool_and_validation_loop():
     meta, source, tools, request = review_fixture()
     config = settings()
-    config.ai_provider = name
-    config.groq_api_key = SecretStr("fake-groq-key")
-    config.groq_model = "test-groq-model"
+    config.ai_provider = "ollama"
     config.ollama_model = "test-local-model"
     config.ollama_base_url = "http://host.docker.internal:11434/v1"
     client = fake_chat_client([
@@ -112,7 +132,7 @@ def test_chat_providers_use_shared_tool_and_validation_loop(name):
             meta, source, []
         ))
     assert result.review_mode == ReviewMode.automated
-    assert result.engine_version == f"{name}-context/{selected_provider(config).model}"
+    assert result.engine_version == "ollama-context/test-local-model"
     assert client.chat.completions.create.await_count == 3
     tools.execute.assert_awaited_once()
     first = client.chat.completions.create.await_args_list[0].kwargs
@@ -120,7 +140,115 @@ def test_chat_providers_use_shared_tool_and_validation_loop(name):
     assert first["messages"][1]["role"] == "user"
     assert first["response_format"] == {"type": "json_object"}
     assert options["base_url"] == selected_provider(config).base_url
-    assert options["api_key"] == ("ollama" if name == "ollama" else "fake-groq-key")
+    assert options["api_key"] == "ollama"
+
+
+def test_groq_uses_native_tools_then_strict_final_schema():
+    meta, source, tools, request = review_fixture()
+    config = settings()
+    config.ai_provider = "groq"
+    config.groq_api_key = SecretStr("fake-groq-key")
+    client = fake_groq_client()
+
+    with (
+        patch("app.services.context_review_engine.RepositoryTools", return_value=tools),
+        patch(
+            "app.services.context_review_engine.prepared_prompt",
+            new=AsyncMock(return_value=request),
+        ),
+        patch(
+            "app.services.context_review_engine.checked_findings",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        result = asyncio.run(ContextReviewEngine(
+            config, client_factory=lambda **_: client
+        ).analyze(meta, source, []))
+
+    assert result.review_mode is ReviewMode.automated
+    assert result.engine_version == "groq-context/test-groq-model"
+    assert client.chat.completions.create.await_count == 2
+    tool_request = client.chat.completions.create.await_args_list[0].kwargs
+    final_request = client.chat.completions.create.await_args_list[1].kwargs
+    assert tool_request["tool_choice"] == "required"
+    assert {item["function"]["name"] for item in tool_request["tools"]} == {
+        "list_files", "list_special_files", "read_file",
+    }
+    assert "response_format" not in tool_request
+    assert "tools" not in final_request
+    assert final_request["response_format"]["type"] == "json_schema"
+    assert final_request["response_format"]["json_schema"]["strict"] is True
+    tools.execute.assert_awaited_once()
+
+
+def test_groq_compaction_marks_removed_changed_context_pending():
+    meta = metadata()
+    request = prompt(
+        meta,
+        "[]",
+        step=0,
+        auto_context={
+            "included": [
+                {"path": "changed.py", "kind": "changed", "content": "changed"},
+                {"path": "related.py", "kind": "related_unchanged", "content": "related"},
+            ],
+            "omitted": [],
+        },
+        coverage_pending=[],
+        evidence_scope={
+            "commit": meta.commit_sha,
+            "diff_lines": {"changed.py": [1]},
+            "auto_context_paths": ["changed.py", "related.py"],
+            "read_file_paths": [],
+        },
+        coverage_context={"omitted": []},
+    )
+
+    compact = compact_groq_request(request)
+
+    assert compact["auto_context"] is None
+    assert compact["coverage_pending"] == ["changed.py"]
+    assert compact["evidence_scope"]["auto_context_paths"] == []
+    assert compact["coverage_context"]["omitted"] == [
+        {"path": "changed.py", "reason": "provider_token_budget"},
+        {"path": "related.py", "reason": "provider_token_budget"},
+    ]
+
+
+def test_groq_retries_one_short_rate_limit_response():
+    meta, source, tools, request = review_fixture()
+    config = settings()
+    config.ai_provider = "groq"
+    config.groq_api_key = SecretStr("fake-groq-key")
+    client = fake_groq_client()
+    successful = list(client.chat.completions.create.side_effect)
+    response = httpx.Response(
+        429,
+        headers={"retry-after": "0.25"},
+        request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+    )
+    limited = APIStatusError("rate limited", response=response, body=None)
+    client.chat.completions.create.side_effect = [limited, *successful]
+
+    with (
+        patch("app.services.context_review_engine.RepositoryTools", return_value=tools),
+        patch(
+            "app.services.context_review_engine.prepared_prompt",
+            new=AsyncMock(return_value=request),
+        ),
+        patch(
+            "app.services.context_review_engine.checked_findings",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch("app.services.context_review_engine.asyncio.sleep", new=AsyncMock()) as sleep,
+    ):
+        result = asyncio.run(ContextReviewEngine(
+            config, client_factory=lambda **_: client
+        ).analyze(meta, source, []))
+
+    assert result.review_mode is ReviewMode.automated
+    sleep.assert_awaited_once_with(0.25)
+    assert client.chat.completions.create.await_count == 3
 
 
 def test_untrusted_pr_text_stays_out_of_provider_system_message():
@@ -136,10 +264,7 @@ def test_untrusted_pr_text_stays_out_of_provider_system_message():
     config = settings()
     config.ai_provider = "groq"
     config.groq_api_key = SecretStr("fake-groq-key")
-    client = fake_chat_client([
-        '{"kind":"tool","tool":{"name":"read_file","path":"app/auth.py"}}',
-        '{"kind":"final","findings":[]}',
-    ])
+    client = fake_groq_client()
     with (
         patch("app.services.context_review_engine.RepositoryTools", return_value=tools),
         patch(

@@ -1,19 +1,24 @@
 """Bounded provider-independent review of immutable PR evidence."""
 
+import asyncio
 import json
+from copy import deepcopy
+from typing import Literal
 
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from app.core.config import Settings, get_settings
 from app.models.dispatch import ScanMetadata, ScanResult, SourceBundle
-from app.models.schemas import Finding, ReviewMode
+from app.models.schemas import Finding, ReviewMode, StrictModel
 from app.services.adapter_errors import AdapterError
 from app.services.ai_providers import selected_provider
 from app.services.coverage_ledger import ai_coverage
 from app.services.manual_review import (
+    AIProposal,
     ModelReply,
     RepositoryTools,
+    ToolCall,
     checked_findings,
     prepared_prompt,
     prompt,
@@ -24,12 +29,265 @@ from app.services.manual_review import (
 
 MAX_MODEL_STEPS = 5
 MAX_CONVERSATION_CHARS = 180_000
+GROQ_FILE_CHARS = 6_000
+GROQ_MAX_RATE_WAIT = 30.0
+GROQ_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List repository paths at the pinned commit.",
+            "parameters": {
+                "type": "object", "properties": {}, "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_special_files",
+            "description": "List manifests, Dockerfiles, and CI files at the pinned commit.",
+            "parameters": {
+                "type": "object", "properties": {}, "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a bounded file chunk at the pinned commit.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "minimum": 1},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+
+class GroqFinalReply(StrictModel):
+    kind: Literal["final"]
+    findings: list[AIProposal] = Field(max_length=100)
+
+
+def strict_json_schema(value):
+    if isinstance(value, dict):
+        result = {key: strict_json_schema(item) for key, item in value.items()}
+        if "properties" in result:
+            result["additionalProperties"] = False
+            result["required"] = list(result["properties"])
+        return result
+    if isinstance(value, list):
+        return [strict_json_schema(item) for item in value]
+    return value
+
+
+def compact_groq_request(request: dict) -> dict:
+    """Remove duplicated file bodies without claiming they were supplied to the model."""
+    compact = deepcopy(request)
+    context = compact.get("auto_context") or {}
+    included = context.get("included") or []
+    scope = compact.get("evidence_scope") or {}
+    coverage = compact.get("coverage_context") or {}
+    pending = set(compact.get("coverage_pending") or [])
+    omitted = list(coverage.get("omitted") or [])
+    omitted_paths = {item.get("path") for item in omitted}
+    for item in included:
+        path = item.get("path")
+        if not path:
+            continue
+        if item.get("kind") == "changed":
+            pending.add(path)
+        if path not in omitted_paths:
+            omitted.append({"path": path, "reason": "provider_token_budget"})
+            omitted_paths.add(path)
+    scope["auto_context_paths"] = []
+    coverage["omitted"] = omitted
+    coverage["selection"] = "PR diff plus native repository tool reads"
+    compact["auto_context"] = None
+    compact["coverage_pending"] = sorted(pending)
+    compact["evidence_scope"] = scope
+    compact["coverage_context"] = coverage
+    for key in (
+        "output_schema",
+        "response_examples",
+        "response_examples_note",
+        "example_next_reply",
+        "schema_rule",
+        "allowed_tools",
+    ):
+        compact.pop(key, None)
+    return compact
+
+
+def retry_after_seconds(exc: APIStatusError) -> float | None:
+    value = exc.response.headers.get("retry-after")
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    return seconds if 0 <= seconds <= GROQ_MAX_RATE_WAIT else None
+
+
+async def groq_call(call):
+    for attempt in range(2):
+        try:
+            return await call()
+        except APIStatusError as exc:
+            delay = retry_after_seconds(exc) if exc.status_code == 429 else None
+            if attempt or delay is None:
+                raise
+            await asyncio.sleep(delay)
+    raise AdapterError("upstream_unavailable", retryable=True)
 
 
 class ContextReviewEngine:
     def __init__(self, settings: Settings | None = None, *, client_factory=AsyncOpenAI):
         self.settings = settings or get_settings()
         self.client_factory = client_factory
+
+    async def _analyze_groq(
+        self,
+        client,
+        provider,
+        metadata: ScanMetadata,
+        source: SourceBundle,
+        tools: RepositoryTools,
+        request: dict,
+    ) -> ScanResult:
+        request = compact_groq_request(request)
+        pending = list(request["coverage_pending"])
+        evidence_scope = request["evidence_scope"]
+        coverage_context = request.get("coverage_context")
+        instructions = request["system"].replace(
+            "Output one JSON object only.",
+            "Use only the registered repository tools; never invent or execute a tool.",
+        )
+        last_result = None
+        file_read_completed = False
+
+        for step in range(MAX_MODEL_STEPS):
+            tool_request = request if step == 0 else prompt(
+                metadata,
+                source.diff,
+                step=step,
+                tool_result=last_result,
+                coverage_pending=pending,
+                file_read_completed=file_read_completed,
+                evidence_scope=evidence_scope,
+                coverage_context=coverage_context,
+            )
+            tool_request = compact_groq_request(tool_request)
+
+            async def request_tool():
+                return await client.chat.completions.create(
+                    model=provider.model,
+                    messages=[
+                        {"role": "system", "content": instructions},
+                        {"role": "user", "content": json.dumps(tool_request)},
+                    ],
+                    tools=GROQ_TOOLS,
+                    tool_choice="required",
+                    reasoning_effort="low",
+                    extra_body={"include_reasoning": False},
+                    max_tokens=4000,
+                )
+
+            response = await groq_call(request_tool)
+            if len(response.choices) != 1:
+                raise AdapterError("invalid_ai_output")
+            choice = response.choices[0]
+            calls = choice.message.tool_calls or []
+            if choice.finish_reason != "tool_calls" or len(calls) != 1:
+                raise AdapterError("invalid_ai_output")
+            native = calls[0].function
+            arguments = json.loads(native.arguments or "{}")
+            reply = ToolCall.model_validate({"name": native.name, **arguments})
+            try:
+                last_result = await tools.execute(reply)
+            except ValueError:
+                last_result = {"error": "unsupported_file_or_tree", "path": reply.path}
+            if reply.name == "read_file" and "content" in last_result:
+                file_read_completed = (
+                    record_file_read(evidence_scope, pending, last_result)
+                    or file_read_completed
+                )
+            if file_read_completed and not pending:
+                break
+        else:
+            raise AdapterError("invalid_ai_output")
+
+        final_request = prompt(
+            metadata,
+            source.diff,
+            step=MAX_MODEL_STEPS,
+            tool_result=last_result,
+            coverage_pending=pending,
+            file_read_completed=file_read_completed,
+            evidence_scope=evidence_scope,
+            coverage_context=coverage_context,
+        )
+        final_request = compact_groq_request(final_request)
+        final_request["next_required_action"] = (
+            "Return the final security review as JSON matching the required schema."
+        )
+        schema = strict_json_schema(GroqFinalReply.model_json_schema())
+
+        async def request_final():
+            return await client.chat.completions.create(
+                model=provider.model,
+                messages=[
+                    {"role": "system", "content": request["system"]},
+                    {"role": "user", "content": json.dumps(final_request)},
+                ],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "aegis_final_review",
+                        "strict": True,
+                        "schema": schema,
+                    },
+                },
+                reasoning_effort="low",
+                extra_body={"include_reasoning": False},
+                max_tokens=4000,
+            )
+
+        response = await groq_call(request_final)
+        if (len(response.choices) != 1
+            or response.choices[0].finish_reason != "stop"
+            or not response.choices[0].message.content):
+            raise AdapterError("invalid_ai_output")
+        reply = GroqFinalReply.model_validate_json(response.choices[0].message.content)
+        require_file_read(file_read_completed)
+        require_context_for_clean(reply.findings, pending)
+        findings = await checked_findings(
+            metadata,
+            reply.findings,
+            tools,
+            mode=ReviewMode.automated,
+            evidence_scope=evidence_scope,
+        )
+        return ScanResult(
+            findings=findings,
+            engine_version=f"{provider.name}-context/{provider.model}"[:100],
+            review_mode=ReviewMode.automated,
+            coverage=[ai_coverage(
+                metadata.commit_sha,
+                ReviewMode.automated,
+                evidence_scope,
+                coverage_context,
+                pending,
+            )],
+        )
 
     async def analyze(
         self,
@@ -43,7 +301,10 @@ class ContextReviewEngine:
         provider = selected_provider(self.settings)
         if source.commit_sha != metadata.commit_sha:
             raise AdapterError("source_incomplete")
-        tools = RepositoryTools(metadata)
+        tools = RepositoryTools(
+            metadata,
+            max_file_chars=GROQ_FILE_CHARS if provider.name == "groq" else 16_000,
+        )
         await tools.ready()
         request = await prepared_prompt(
             metadata, source, tools, scanner_findings, graph_result=graph_result
@@ -60,6 +321,10 @@ class ContextReviewEngine:
             if provider.base_url:
                 client_options["base_url"] = provider.base_url
             async with self.client_factory(**client_options) as client:
+                if provider.name == "groq":
+                    return await self._analyze_groq(
+                        client, provider, metadata, source, tools, request
+                    )
                 for step in range(MAX_MODEL_STEPS):
                     if len(json.dumps(messages)) > MAX_CONVERSATION_CHARS:
                         raise AdapterError("source_incomplete")
