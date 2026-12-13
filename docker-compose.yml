@@ -35,6 +35,32 @@ services:
       - scan-source:/scan-data
     restart: "no"
 
+  trivy-db-init:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.scanner
+    command: ["python", "-m", "app.workers.prepare_trivy_db"]
+    environment:
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/cache
+      TRIVY_CACHE_DIR: /cache/trivy
+    volumes:
+      - trivy-cache:/cache
+    read_only: true
+    tmpfs:
+      - /tmp:size=536870912,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 2g
+    cpus: 2
+    networks:
+      - scanner-network
+    init: true
+    restart: "no"
+
   backend:
     build:
       context: ./backend
@@ -101,6 +127,8 @@ services:
       - trivy-cache:/cache
     depends_on:
       scan-volume-init:
+        condition: service_completed_successfully
+      trivy-db-init:
         condition: service_completed_successfully
     read_only: true
     tmpfs:

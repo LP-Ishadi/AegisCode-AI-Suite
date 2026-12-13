@@ -222,6 +222,7 @@ class ScannerTests(unittest.TestCase):
         for call in trivy_calls:
             args = call.args[0]
             self.assertEqual(args[args.index("--cache-backend") + 1], "fs")
+            self.assertIn("--skip-db-update", args)
 
     def test_scanner_pipeline_finishes_without_openai_key(self):
         metadata = ScanMetadata.model_construct(commit_sha="a" * 40)
