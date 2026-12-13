@@ -14,6 +14,8 @@ from app.services.redaction import redact
 from app.services.repository_snapshot import Snapshot
 
 OUTPUT_LIMIT = 8_000_000
+IMAGE_SCAN_TIMEOUT = 30
+IMAGE_SCAN_BUDGET = 90
 MAX_FINDINGS = 500
 RULES = Path("/opt/aegis/rules/aegis.yaml")
 SAFE_ID = re.compile(r"[^A-Za-z0-9_.:-]+")
@@ -318,11 +320,11 @@ class ScannerSuite:
             raise AdapterError("source_incomplete")
         image_refs = image_references(snapshot)
         unique_images = sorted({reference for _, _, reference in image_refs})
-        async def trivy_command(argv: list[str]) -> bytes:
+        async def trivy_command(argv: list[str], *, timeout: int = 75) -> bytes:
             # The filesystem cache retains analyzed image layers across scans.
             # Serialize all requests because Trivy's cache database uses a lock.
             async with TRIVY_LOCK:
-                return await run_command(argv, timeout=75)
+                return await run_command(argv, timeout=timeout)
 
         commands = [
             run_command(
@@ -363,30 +365,9 @@ class ScannerSuite:
                 ["trufflehog", "--no-verification", "--no-update", "--json", "filesystem", root]
             ),
         ]
-        for reference in unique_images:
-            commands.append(
-                trivy_command(
-                    [
-                        "trivy",
-                        "image",
-                        "--image-src",
-                        "remote",
-                        "--scanners",
-                        "vuln",
-                        "--format",
-                        "json",
-                        "--cache-backend",
-                        "fs",
-                        "--skip-db-update",
-                        "--quiet",
-                        "--disable-telemetry",
-                        reference,
-                    ],
-                )
-            )
         tasks = [asyncio.create_task(command) for command in commands]
         try:
-            semgrep, trivy, trufflehog, *images = await asyncio.gather(*tasks)
+            semgrep, trivy, trufflehog = await asyncio.gather(*tasks)
         except BaseException:
             for task in tasks:
                 task.cancel()
@@ -398,8 +379,41 @@ class ScannerSuite:
                 + parse_trivy(json.loads(trivy), snapshot)
                 + parse_trufflehog(trufflehog, snapshot)
             )
-            image_results = dict(zip(unique_images, images, strict=True))
+            image_results: dict[str, bytes] = {}
+            image_scans_omitted = 0
+            deadline = asyncio.get_running_loop().time() + IMAGE_SCAN_BUDGET
+            for index, reference in enumerate(unique_images):
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    image_scans_omitted += len(unique_images) - index
+                    break
+                try:
+                    image_results[reference] = await trivy_command(
+                        [
+                            "trivy",
+                            "image",
+                            "--image-src",
+                            "remote",
+                            "--scanners",
+                            "vuln",
+                            "--format",
+                            "json",
+                            "--cache-backend",
+                            "fs",
+                            "--skip-db-update",
+                            "--quiet",
+                            "--disable-telemetry",
+                            reference,
+                        ],
+                        timeout=max(1, min(IMAGE_SCAN_TIMEOUT, int(remaining))),
+                    )
+                except AdapterError as exc:
+                    if not exc.retryable:
+                        raise
+                    image_scans_omitted += 1
             for path, line, reference in image_refs:
+                if reference not in image_results:
+                    continue
                 findings.extend(
                     parse_trivy_image(json.loads(image_results[reference]), path, line, reference)
                 )
@@ -409,5 +423,7 @@ class ScannerSuite:
         return ScanResult(
             findings=retained,
             findings_omitted=omitted,
+            image_scans_total=len(unique_images),
+            image_scans_omitted=image_scans_omitted,
             engine_version="semgrep+trivy+trufflehog/v1",
         )

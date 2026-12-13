@@ -93,8 +93,7 @@ async def process_one(queue: ScanQueue, pipeline: ScanPipeline) -> bool:
         accepted_modes = {
             item.mode for item in result.coverage
             if item.commit_sha == job.payload.commit_sha
-            and (item.status is CoverageStatus.complete
-                 or (result.findings and item.status is CoverageStatus.partial))
+            and item.status in {CoverageStatus.complete, CoverageStatus.partial}
         }
         if result.review_mode not in accepted_modes:
             raise AdapterError("source_incomplete")

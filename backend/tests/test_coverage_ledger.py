@@ -69,3 +69,18 @@ def test_scanner_ledger_records_bounded_finding_output():
     assert coverage.scanner_stages["findings_output"] == "truncated"
     assert payload["summary"]["reported_findings"] == 500
     assert payload["summary"]["omitted_findings"] == 189
+
+
+def test_scanner_ledger_records_unavailable_image_scans_as_partial():
+    coverage = scanner_coverage(
+        "a" * 40,
+        frozenset({"Dockerfile"}),
+        image_scans_total=3,
+        image_scans_omitted=1,
+    )
+
+    assert coverage.status is CoverageStatus.partial
+    assert coverage.reason == "image_scan_unavailable"
+    assert coverage.scanner_stages["trivy_base_images"] == "partial"
+    assert coverage.scanner_stages["trivy_base_images_total"] == "3"
+    assert coverage.scanner_stages["trivy_base_images_omitted"] == "1"
