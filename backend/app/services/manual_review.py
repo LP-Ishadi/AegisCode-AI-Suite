@@ -269,8 +269,9 @@ def prompt(
 
 
 class RepositoryTools:
-    def __init__(self, metadata: ScanMetadata):
+    def __init__(self, metadata: ScanMetadata, *, max_file_chars: int = MAX_FILE_CHARS):
         self.metadata = metadata
+        self.max_file_chars = max_file_chars
         self.api = GitHubAPI(get_settings())
         self.token = None
         self.paths = None
@@ -344,9 +345,9 @@ class RepositoryTools:
         chunk = []
         length = 0
         for line in lines[start_line - 1:]:
-            if len(line) > MAX_FILE_CHARS:
+            if len(line) > self.max_file_chars:
                 raise ValueError("A source line exceeds the read_file chunk limit")
-            if length + len(line) > MAX_FILE_CHARS:
+            if length + len(line) > self.max_file_chars:
                 break
             chunk.append(line)
             length += len(line)
