@@ -350,6 +350,10 @@ class ScannerSuite:
                     "json",
                     "--cache-backend",
                     "fs",
+                    # The scanner container starts only after the shared
+                    # vulnerability database has been prepared. Never spend a
+                    # PR job's bounded runtime checking or downloading it.
+                    "--skip-db-update",
                     "--quiet",
                     "--disable-telemetry",
                     root,
@@ -373,6 +377,7 @@ class ScannerSuite:
                         "json",
                         "--cache-backend",
                         "fs",
+                        "--skip-db-update",
                         "--quiet",
                         "--disable-telemetry",
                         reference,
