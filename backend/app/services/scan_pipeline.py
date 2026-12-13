@@ -101,6 +101,8 @@ class ScannerPipeline:
             snapshot.paths,
             reported_findings=len(result.findings),
             omitted_findings=result.findings_omitted,
+            image_scans_total=result.image_scans_total,
+            image_scans_omitted=result.image_scans_omitted,
         )]
         if settings.ai_scanning_enabled:
             repo = await asyncio.to_thread(self.authorize, metadata)
@@ -125,4 +127,6 @@ class ScannerPipeline:
             review_mode=review_mode, coverage=coverage,
             context_graph=graph_result,
             findings_omitted=result.findings_omitted,
+            image_scans_total=result.image_scans_total,
+            image_scans_omitted=result.image_scans_omitted,
         )

@@ -211,6 +211,8 @@ class ScannerTests(unittest.TestCase):
         with patch("app.services.scanner_suite.run_command", side_effect=fake_run) as run:
             result = asyncio.run(ScannerSuite().scan(self.snapshot))
         self.assertEqual(result.findings, [])
+        self.assertEqual(result.image_scans_total, 1)
+        self.assertEqual(result.image_scans_omitted, 0)
         self.assertEqual(run.call_count, 4)
         semgrep_args = next(
             call.args[0] for call in run.call_args_list if call.args[0][0] == "semgrep"
@@ -223,6 +225,23 @@ class ScannerTests(unittest.TestCase):
             args = call.args[0]
             self.assertEqual(args[args.index("--cache-backend") + 1], "fs")
             self.assertIn("--skip-db-update", args)
+
+    def test_unavailable_image_scan_is_recorded_without_failing_core_scan(self):
+        async def fake_run(argv, **_):
+            if argv[0] == "semgrep":
+                return b'{"results": []}'
+            if argv[0] == "trufflehog":
+                return b""
+            if argv[:2] == ["trivy", "image"]:
+                raise AdapterError("scanner_unavailable", retryable=True)
+            return b'{"SchemaVersion": 2, "Results": []}'
+
+        with patch("app.services.scanner_suite.run_command", side_effect=fake_run):
+            result = asyncio.run(ScannerSuite().scan(self.snapshot))
+
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.image_scans_total, 1)
+        self.assertEqual(result.image_scans_omitted, 1)
 
     def test_scanner_pipeline_finishes_without_openai_key(self):
         metadata = ScanMetadata.model_construct(commit_sha="a" * 40)

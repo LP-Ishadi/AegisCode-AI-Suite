@@ -146,7 +146,15 @@ class SourceBundle(StrictModel):
 class ScanResult(StrictModel):
     findings: list[Finding] = Field(max_length=1000)
     findings_omitted: int = Field(default=0, ge=0)
+    image_scans_total: int = Field(default=0, ge=0, le=8)
+    image_scans_omitted: int = Field(default=0, ge=0, le=8)
     engine_version: str = Field(min_length=1, max_length=100)
     review_mode: ReviewMode = ReviewMode.scanner_only
     coverage: list[ReviewCoverage] = Field(default_factory=list, max_length=2)
     context_graph: dict | None = None
+
+    @model_validator(mode="after")
+    def valid_image_scan_counts(self):
+        if self.image_scans_omitted > self.image_scans_total:
+            raise ValueError("Omitted image scans cannot exceed total image scans")
+        return self
