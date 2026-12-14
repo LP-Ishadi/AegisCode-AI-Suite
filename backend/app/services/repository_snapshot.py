@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from app.services.adapter_errors import AdapterError
 from app.services.github_source import GitHubAPI, authorize_repository
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
+logger = logging.getLogger(__name__)
 
 
 def safe_path(value: str) -> bool:
@@ -43,16 +45,20 @@ class RepositorySnapshotProvider:
 
     async def fetch_into(self, metadata: ScanMetadata, root: Path) -> Snapshot:
         await asyncio.to_thread(self.authorize, metadata)
+        logger.info("Scan stage completed stage=snapshot_authorization")
         token = await self.api.installation_token(metadata)
+        logger.info("Scan stage completed stage=snapshot_github_token")
         repo = await self.api.request(
             "GET", f"/repositories/{metadata.github_repository_id}", token
         )
+        logger.info("Scan stage completed stage=snapshot_github_repository")
         ref = RepositoryRef.model_validate(repo)
         if ref.id != metadata.github_repository_id:
             raise AdapterError("repository_not_connected")
         data = await self.api.request(
             "GET", f"/repos/{ref.full_name}/git/trees/{metadata.commit_sha}?recursive=1", token
         )
+        logger.info("Scan stage completed stage=snapshot_github_tree")
         entries = data.get("tree")
         if data.get("truncated") or not isinstance(entries, list) or len(entries) > 2000:
             raise AdapterError("source_incomplete")

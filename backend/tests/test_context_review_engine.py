@@ -12,7 +12,13 @@ from app.models.dispatch import ScanMetadata, ScanResult, SourceBundle
 from app.models.schemas import CoverageStatus, Finding, ReviewCoverage, ReviewMode
 from app.services.adapter_errors import AdapterError
 from app.services.ai_providers import selected_provider
-from app.services.context_review_engine import ContextReviewEngine, compact_groq_request
+from app.services.context_review_engine import (
+    GROQ_FINAL_MAX_TOKENS,
+    GROQ_SCANNER_SAMPLE_LIMIT,
+    GROQ_TOOL_MAX_TOKENS,
+    ContextReviewEngine,
+    compact_groq_request,
+)
 from app.services.manual_review import RepositoryTools, prepared_prompt, prompt
 from app.services.repository_snapshot import Snapshot
 from app.services.review_evidence import scanner_evidence
@@ -175,9 +181,12 @@ def test_groq_uses_native_tools_then_strict_final_schema():
         "list_files", "list_special_files", "read_file",
     }
     assert "response_format" not in tool_request
+    assert tool_request["max_tokens"] == GROQ_TOOL_MAX_TOKENS
+    assert "system" not in json.loads(tool_request["messages"][1]["content"])
     assert "tools" not in final_request
     assert final_request["response_format"]["type"] == "json_schema"
     assert final_request["response_format"]["json_schema"]["strict"] is True
+    assert final_request["max_tokens"] == GROQ_FINAL_MAX_TOKENS
     tools.execute.assert_awaited_once()
 
 
@@ -213,6 +222,36 @@ def test_groq_compaction_marks_removed_changed_context_pending():
         {"path": "changed.py", "reason": "provider_token_budget"},
         {"path": "related.py", "reason": "provider_token_budget"},
     ]
+
+
+def test_groq_compaction_balances_and_bounds_scanner_evidence():
+    request = {
+        "scanner_evidence": {
+            "sampled_findings": [
+                {
+                    "source": source,
+                    "message": "x" * 500,
+                    "rule_id": f"rule-{source}-{number}",
+                }
+                for source in ("code", "dependency", "secret", "image", "other")
+                for number in range(4)
+            ],
+            "omitted_findings": 3,
+        },
+        "local_findings": [{"rule_id": str(number)} for number in range(12)],
+    }
+
+    compact = compact_groq_request(request)
+
+    samples = compact["scanner_evidence"]["sampled_findings"]
+    assert len(samples) == GROQ_SCANNER_SAMPLE_LIMIT
+    assert {item["source"] for item in samples} == {
+        "code", "dependency", "secret", "image", "other"
+    }
+    assert all(len(item["message"]) == 240 for item in samples)
+    assert compact["scanner_evidence"]["omitted_findings"] == 15
+    assert len(compact["local_findings"]) == 8
+    assert compact["local_findings_omitted"] == 4
 
 
 def test_groq_retries_one_short_rate_limit_response():

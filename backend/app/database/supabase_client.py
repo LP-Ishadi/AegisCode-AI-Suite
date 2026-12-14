@@ -5,6 +5,8 @@ from supabase import Client, ClientOptions, create_client
 
 from app.core.config import get_settings
 
+SERVICE_POSTGREST_TIMEOUT = 20
+
 
 def get_supabase_client(access_token: str | None = None) -> Client:
     settings = get_settings()
@@ -32,6 +34,8 @@ def get_service_client() -> Client:
         str(settings.supabase_url).rstrip("/"),
         settings.supabase_service_key.get_secret_value(),
         options=ClientOptions(
-            persist_session=False, auto_refresh_token=False, postgrest_client_timeout=5
+            persist_session=False,
+            auto_refresh_token=False,
+            postgrest_client_timeout=SERVICE_POSTGREST_TIMEOUT,
         ),
     )

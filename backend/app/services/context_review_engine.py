@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from copy import deepcopy
 from typing import Literal
 
@@ -31,6 +32,12 @@ MAX_MODEL_STEPS = 5
 MAX_CONVERSATION_CHARS = 180_000
 GROQ_FILE_CHARS = 6_000
 GROQ_MAX_RATE_WAIT = 30.0
+GROQ_SCANNER_SAMPLE_LIMIT = 8
+GROQ_SCANNER_MESSAGE_CHARS = 240
+GROQ_LOCAL_FINDING_LIMIT = 8
+GROQ_TOOL_MAX_TOKENS = 512
+GROQ_FINAL_MAX_TOKENS = 2_000
+logger = logging.getLogger(__name__)
 GROQ_TOOLS = [
     {
         "type": "function",
@@ -114,6 +121,36 @@ def compact_groq_request(request: dict) -> dict:
     compact["coverage_pending"] = sorted(pending)
     compact["evidence_scope"] = scope
     compact["coverage_context"] = coverage
+    findings = list(compact.get("local_findings") or [])
+    compact["local_findings"] = findings[:GROQ_LOCAL_FINDING_LIMIT]
+    compact["local_findings_omitted"] = max(
+        0, len(findings) - GROQ_LOCAL_FINDING_LIMIT
+    )
+    scanner = compact.get("scanner_evidence")
+    if isinstance(scanner, dict):
+        samples = list(scanner.get("sampled_findings") or [])
+        by_source: dict[str, list[dict]] = {}
+        for item in samples:
+            by_source.setdefault(item.get("source", "other"), []).append(item)
+        selected = []
+        source_order = ("code", "dependency", "secret", "image", "other")
+        while len(selected) < GROQ_SCANNER_SAMPLE_LIMIT:
+            added = False
+            for source in source_order:
+                bucket = by_source.get(source) or []
+                if bucket and len(selected) < GROQ_SCANNER_SAMPLE_LIMIT:
+                    item = bucket.pop(0).copy()
+                    item["message"] = str(item.get("message", ""))[
+                        :GROQ_SCANNER_MESSAGE_CHARS
+                    ]
+                    selected.append(item)
+                    added = True
+            if not added:
+                break
+        scanner["sampled_findings"] = selected
+        scanner["omitted_findings"] = int(scanner.get("omitted_findings") or 0) + (
+            len(samples) - len(selected)
+        )
     for key in (
         "output_schema",
         "response_examples",
@@ -137,13 +174,19 @@ def retry_after_seconds(exc: APIStatusError) -> float | None:
     return seconds if 0 <= seconds <= GROQ_MAX_RATE_WAIT else None
 
 
-async def groq_call(call):
+async def groq_call(call, phase: str):
     for attempt in range(2):
         try:
             return await call()
+        except APIConnectionError:
+            logger.warning("Groq connection failed phase=%s", phase)
+            raise
         except APIStatusError as exc:
             delay = retry_after_seconds(exc) if exc.status_code == 429 else None
             if attempt or delay is None:
+                logger.warning(
+                    "Groq request rejected phase=%s status=%s", phase, exc.status_code
+                )
                 raise
             await asyncio.sleep(delay)
     raise AdapterError("upstream_unavailable", retryable=True)
@@ -164,10 +207,11 @@ class ContextReviewEngine:
         request: dict,
     ) -> ScanResult:
         request = compact_groq_request(request)
+        system = request.pop("system")
         pending = list(request["coverage_pending"])
         evidence_scope = request["evidence_scope"]
         coverage_context = request.get("coverage_context")
-        instructions = request["system"].replace(
+        instructions = system.replace(
             "Output one JSON object only.",
             "Use only the registered repository tools; never invent or execute a tool.",
         )
@@ -186,6 +230,7 @@ class ContextReviewEngine:
                 coverage_context=coverage_context,
             )
             tool_request = compact_groq_request(tool_request)
+            tool_request.pop("system", None)
 
             async def request_tool():
                 return await client.chat.completions.create(
@@ -198,10 +243,10 @@ class ContextReviewEngine:
                     tool_choice="required",
                     reasoning_effort="low",
                     extra_body={"include_reasoning": False},
-                    max_tokens=4000,
+                    max_tokens=GROQ_TOOL_MAX_TOKENS,
                 )
 
-            response = await groq_call(request_tool)
+            response = await groq_call(request_tool, "native_tool")
             if len(response.choices) != 1:
                 raise AdapterError("invalid_ai_output")
             choice = response.choices[0]
@@ -236,6 +281,7 @@ class ContextReviewEngine:
             coverage_context=coverage_context,
         )
         final_request = compact_groq_request(final_request)
+        final_request.pop("system", None)
         final_request["next_required_action"] = (
             "Return the final security review as JSON matching the required schema."
         )
@@ -245,7 +291,7 @@ class ContextReviewEngine:
             return await client.chat.completions.create(
                 model=provider.model,
                 messages=[
-                    {"role": "system", "content": request["system"]},
+                    {"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(final_request)},
                 ],
                 response_format={
@@ -258,10 +304,10 @@ class ContextReviewEngine:
                 },
                 reasoning_effort="low",
                 extra_body={"include_reasoning": False},
-                max_tokens=4000,
+                max_tokens=GROQ_FINAL_MAX_TOKENS,
             )
 
-        response = await groq_call(request_final)
+        response = await groq_call(request_final, "final_schema")
         if (len(response.choices) != 1
             or response.choices[0].finish_reason != "stop"
             or not response.choices[0].message.content):

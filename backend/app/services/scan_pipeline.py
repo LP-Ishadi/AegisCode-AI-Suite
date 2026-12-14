@@ -1,6 +1,7 @@
 """Injectable source and AI adapters. No repository execution in the API/worker."""
 
 import asyncio
+import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol
@@ -18,6 +19,8 @@ from app.services.github_source import authorize_repository
 from app.services.graph_context import RemoteGraph
 from app.services.remote_scanner import RemoteScannerSuite
 from app.services.repository_snapshot import RepositorySnapshotProvider
+
+logger = logging.getLogger(__name__)
 
 
 class SourceProvider(Protocol):
@@ -75,12 +78,14 @@ class ScannerPipeline:
             root = Path(directory) / "source"
             root.mkdir()
             snapshot = await self.snapshot.fetch_into(metadata, root)
+            logger.info("Scan stage completed stage=github_snapshot")
             graph_task = (
                 asyncio.create_task(self.graph.rank(snapshot, metadata))
                 if self.graph else None
             )
             try:
                 result = await self.scanners.scan(snapshot)
+                logger.info("Scan stage completed stage=mandatory_scanners")
             except BaseException:
                 if graph_task:
                     graph_task.cancel()
@@ -106,13 +111,16 @@ class ScannerPipeline:
         )]
         if settings.ai_scanning_enabled:
             repo = await asyncio.to_thread(self.authorize, metadata)
+            logger.info("Scan stage completed stage=ai_authorization")
             if repo.get("ai_scan_enabled") is True:
                 source = await self.source.fetch(metadata)
+                logger.info("Scan stage completed stage=github_ai_source")
                 if source.commit_sha != metadata.commit_sha:
                     raise ValueError("Fetched AI source does not match the queued commit")
                 ai_result = await self.engine.analyze(
                     metadata, source, findings, graph_result=graph_result
                 )
+                logger.info("Scan stage completed stage=ai_review")
                 seen = {(f.rule_id, f.file_path, f.line) for f in findings}
                 findings.extend(
                     f for f in ai_result.findings if (f.rule_id, f.file_path, f.line) not in seen
