@@ -136,9 +136,12 @@ async def run(once: bool = False) -> None:
     while True:
         try:
             processed = await process_one(queue, pipeline)
-        except Exception:
+        except Exception as exc:
             # Do not log exception text, queued metadata, tokens, diffs or findings.
-            logger.error("Queue operation failed; any held lease will expire")
+            logger.error(
+                "Queue operation failed type=%s; any held lease will expire",
+                type(exc).__name__,
+            )
             if once:
                 raise SystemExit(1) from None
             processed = False
