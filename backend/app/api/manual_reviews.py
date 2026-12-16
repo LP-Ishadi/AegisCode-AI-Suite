@@ -21,7 +21,7 @@ from app.services.manual_review import (
     initial_prompt,
     prompt,
     record_file_read,
-    require_context_for_clean,
+    require_context_for_final,
     require_file_read,
 )
 
@@ -231,7 +231,7 @@ async def submit_response(review_id: UUID, submission: Submission, user: Authent
             findings = []
         else:
             require_file_read(file_read_completed)
-            require_context_for_clean(reply.findings, pending)
+            require_context_for_final(pending)
             findings = await checked_findings(
                 metadata, reply.findings, tools, evidence_scope=evidence_scope
             )

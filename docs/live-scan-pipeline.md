@@ -84,8 +84,25 @@ enable AI on the repository in step 4:
 The same bounded prompts, file tools, and finding checks apply to each provider.
 Source redaction is best-effort; cloud providers receive potentially proprietary
 code. OpenAI requests set `store=False`, which does not promise zero provider
-retention. The automated loop currently allows at most five model steps and is
-not yet a resumable AI job. The separate worker runs Semgrep, Trivy, and
+retention. The automated loop is not yet a resumable AI job. OpenAI and Ollama
+allow at most five model steps; Groq allows at most eight so bounded diff batches
+can still be followed by required file reads. Groq parses the redacted comparison
+into complete file/hunk units and greedily packs them into at most four
+tokenizer-measured batches. Each batch is sent once. Candidate findings from a
+batch are bounded and carried into the final structured request; after all batches,
+later requests explicitly omit the diff and use repository tools. A single hunk is
+never cut in a way that could corrupt line-number meaning. If it cannot fit the
+absolute request budget, or the comparison needs more than four batches, the review
+fails closed as `source_incomplete`.
+
+Before every Groq attempt, the worker counts serialized messages plus tool or
+response schemas with the GPT-OSS tokenizer and reserves the requested output
+tokens. It also admits the request through a rolling 8,000-token, 60-second window
+shared by consecutive reviews in that sequential worker. Reported actual usage
+refunds unused reserved output capacity. This is a conservative built-in ceiling;
+account-specific configuration is planned with the other safe limits. The tokenizer
+vocabulary is cached in the worker image, so preflight needs no runtime network access.
+The separate worker runs Semgrep, Trivy, and
 TruffleHog when started through Docker Compose; see [scanner suite](scanner-suite.md).
 
 Rebuild and recreate the containers:
@@ -175,8 +192,9 @@ for a running/completed scan or an older revision. Never manually reset a runnin
 - `github_configuration` / `github_access_denied`: invalid key, permissions, inaccessible
   commit/repo, or installation removed; verify GitHub App setup.
 - `ai_configuration`: missing selected-provider key/model or unsupported model/request.
-- `source_incomplete`: comparison exceeds bounds, commits are paginated, or any patch is
-  binary, missing, truncated or unsupported. No partial review is reported as clean.
+- `source_incomplete`: comparison, Groq request preflight, hunk size, or batch count
+  exceeds bounds; commits are paginated; or a patch is binary, missing, truncated or
+  unsupported. No partial review is reported as clean.
 - `invalid_ai_output`: refusal, incomplete response or findings outside supplied paths/lines.
 - `upstream_unavailable` / `timeout`: retryable network/provider error, up to three attempts.
 
@@ -186,10 +204,12 @@ This is bounded **changed-code and related-context review**, not full-repository
 the pinned head SHA through the base repository; inaccessible SHAs fail explicitly.
 The worker never follows webhook clone/patch URLs, HTTP redirects, or runs repository
 code. Model findings require human review. A crash may repeat a provider call because
-queue delivery is at least once. Provider quotas and an operational budget are still needed.
+queue delivery is at least once. The local TPM window reduces bursts but cannot
+coordinate multiple worker processes or replace the exact Groq organization limits.
 
 References: [GitHub App installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app),
 [GitHub commit comparison](https://docs.github.com/en/rest/commits/commits#compare-two-commits),
+[Groq rate limits](https://console.groq.com/docs/rate-limits),
 [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs).
 
 ## Local verification

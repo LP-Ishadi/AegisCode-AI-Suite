@@ -62,7 +62,9 @@ a five-model-step limit and one required successful file read. Its OpenAI,
 Groq, and Ollama paths have mocked tests but have not been validated live. The current
 dashboard separates code/dependency findings from referenced Docker image
 advisories. It does not yet show a coverage ledger or separate scanner findings
-from AI-proposed findings. Automated AI steps are not resumable.
+from AI-proposed findings. Completed scanner stages are checkpointed by job and
+immutable commit, so provider retries do not rerun mandatory scanners. Individual
+automated AI steps are not yet resumable.
 
 ## Target flow
 
@@ -254,9 +256,22 @@ backend and worker.
    malformed JSON, unavailable provider, and prompt-injection cases using
    mocked clients. Provider adapters are implemented and mocked tests pass;
    live provider testing still requires an operator-supplied key or local model.
+   Groq now parses the redacted diff into complete file/hunk units and packs them
+   into at most four tokenizer-measured batches. Each batch is sent once, its
+   bounded candidate findings are carried to the final structured request, and
+   subsequent tool requests omit the diff. Every Groq request is counted with the
+   GPT-OSS tokenizer, including tool or final-schema input and reserved output,
+   and is rejected locally when it exceeds the safe request budget. A rolling
+   8,000-token, 60-second worker window controls TPM bursts and reconciles reserved
+   output against reported actual usage. AI batch checkpoints and cross-process
+   quota coordination remain part of later orchestration work.
 6. **Resumable AI orchestration.** Split long AI review from the scan lease.
    Test crash/retry, stale lease, changed PR commit, duplicate webhook, and
    exhausted budgets. Preserve the original scanner outcome.
+   The scanner-stage checkpoint foundation is implemented: normalized scanner output,
+   snapshot paths, and optional bounded graph hints persist for 24 hours and survive
+   lease rotation. It deliberately excludes raw source. AI request/tool checkpoints
+   and separately leased batch orchestration remain planned.
 7. **Dashboard.** Show scanner findings, AI proposals, human triage, coverage,
    and scanner/AI availability separately. Keep Docker image advisories in
    their existing category. A filtered view must not imply absent findings

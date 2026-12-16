@@ -88,9 +88,10 @@ def safe_path(value: str) -> bool:
     )
 
 
-def require_context_for_clean(findings: list[Finding], pending: list[str]) -> None:
-    if not findings and pending:
-        raise ValueError("Read the pending changed files before an empty final review")
+def require_context_for_final(pending: list[str]) -> None:
+    """Reject every final response until all pending changed files were supplied."""
+    if pending:
+        raise ValueError("Read all pending changed files before a final review")
 
 
 def require_file_read(completed: bool) -> None:
@@ -176,8 +177,8 @@ def prompt(
             "A partial chunk does not complete coverage of a changed file. "
             "Use scanner findings as leads; trace relevant changed code through callers, "
             "permission checks, dependencies, and configuration before concluding. "
-            "An empty final answer is not accepted while changed files remain in "
-            "coverage_pending. "
+            "No final answer is accepted while changed files remain in "
+            "coverage_pending. Read every pending file completely first. "
             "Never repeat credentials or secret values. Output one JSON object only."
         ),
         "review": {
@@ -269,8 +270,9 @@ def prompt(
 
 
 class RepositoryTools:
-    def __init__(self, metadata: ScanMetadata):
+    def __init__(self, metadata: ScanMetadata, *, max_file_chars: int = MAX_FILE_CHARS):
         self.metadata = metadata
+        self.max_file_chars = max_file_chars
         self.api = GitHubAPI(get_settings())
         self.token = None
         self.paths = None
@@ -344,9 +346,9 @@ class RepositoryTools:
         chunk = []
         length = 0
         for line in lines[start_line - 1:]:
-            if len(line) > MAX_FILE_CHARS:
+            if len(line) > self.max_file_chars:
                 raise ValueError("A source line exceeds the read_file chunk limit")
-            if length + len(line) > MAX_FILE_CHARS:
+            if length + len(line) > self.max_file_chars:
                 break
             chunk.append(line)
             length += len(line)

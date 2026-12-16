@@ -1,7 +1,9 @@
 """Validated GitHub metadata and worker contracts; source content is never queued."""
 
+import json
 from datetime import datetime
-from typing import Annotated
+from pathlib import PurePosixPath
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
@@ -145,7 +147,55 @@ class SourceBundle(StrictModel):
 
 class ScanResult(StrictModel):
     findings: list[Finding] = Field(max_length=1000)
+    findings_omitted: int = Field(default=0, ge=0)
+    image_scans_total: int = Field(default=0, ge=0, le=8)
+    image_scans_omitted: int = Field(default=0, ge=0, le=8)
     engine_version: str = Field(min_length=1, max_length=100)
     review_mode: ReviewMode = ReviewMode.scanner_only
     coverage: list[ReviewCoverage] = Field(default_factory=list, max_length=2)
     context_graph: dict | None = None
+
+    @model_validator(mode="after")
+    def valid_image_scan_counts(self):
+        if self.image_scans_omitted > self.image_scans_total:
+            raise ValueError("Omitted image scans cannot exceed total image scans")
+        return self
+
+
+class ScannerStageCheckpoint(StrictModel):
+    """Content-free resume state after immutable mandatory scanners complete."""
+
+    version: Literal["scanner-v1"] = "scanner-v1"
+    commit_sha: Sha
+    scanner_result: ScanResult
+    snapshot_paths: list[str] = Field(max_length=2000)
+    graph_result: dict | None = None
+
+    @model_validator(mode="after")
+    def valid_checkpoint(self):
+        result = self.scanner_result
+        if result.review_mode is not ReviewMode.scanner_only:
+            raise ValueError("Checkpoint must contain a scanner-only result")
+        if result.coverage or result.context_graph is not None or len(result.findings) > 500:
+            raise ValueError("Checkpoint scanner result is not a bounded raw scanner result")
+        if len(set(self.snapshot_paths)) != len(self.snapshot_paths):
+            raise ValueError("Checkpoint snapshot paths must be unique")
+        for value in self.snapshot_paths:
+            path = PurePosixPath(value)
+            if (
+                not value
+                or len(value) > 1024
+                or path.is_absolute()
+                or any(part in {"", ".", ".."} for part in value.split("/"))
+                or "\\" in value
+                or any(ord(character) < 32 for character in value)
+            ):
+                raise ValueError("Checkpoint contains an invalid snapshot path")
+        if self.graph_result is not None:
+            if self.graph_result.get("commit") != self.commit_sha:
+                raise ValueError("Checkpoint graph commit does not match")
+            if len(json.dumps(self.graph_result, ensure_ascii=True)) > 32_768:
+                raise ValueError("Checkpoint graph exceeds its bounded size")
+        if len(self.model_dump_json()) > 5_242_880:
+            raise ValueError("Checkpoint exceeds its bounded size")
+        return self

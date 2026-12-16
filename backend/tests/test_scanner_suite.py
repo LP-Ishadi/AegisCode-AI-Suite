@@ -6,14 +6,16 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from app.models.dispatch import ScanMetadata, ScanResult
+from app.models.schemas import Finding, Severity
 from app.services.adapter_errors import AdapterError
 from app.services.repository_snapshot import RepositorySnapshotProvider, Snapshot
 from app.services.scan_pipeline import ScannerPipeline
 from app.services.scanner_suite import (
     ScannerSuite,
+    bounded_findings,
     image_references,
     parse_semgrep,
     parse_trivy_image,
@@ -168,6 +170,29 @@ class ScannerTests(unittest.TestCase):
         (self.root / "Dockerfile").write_text("FROM ghcr.io/example/app:1\n")
         self.assertEqual(image_references(self.snapshot)[0][2], "ghcr.io/example/app:1")
 
+    def test_findings_are_deduplicated_and_bounded_by_severity(self):
+        findings = [
+            Finding(
+                rule_id=f"rule-{number}",
+                file_path="app.py",
+                line=number + 1,
+                severity="low",
+                message="Low priority finding.",
+            )
+            for number in range(501)
+        ]
+        critical = findings[-1].model_copy(
+            update={"severity": Severity.critical, "message": "Critical finding."}
+        )
+        duplicate = findings[0].model_copy(update={"severity": Severity.info})
+
+        retained, omitted = bounded_findings([*findings, duplicate, critical])
+
+        self.assertEqual(len(retained), 500)
+        self.assertEqual(omitted, 1)
+        self.assertEqual(retained[0], critical)
+        self.assertEqual(len({(item.rule_id, item.file_path, item.line) for item in retained}), 500)
+
     def test_repository_semgrep_ignore_fails_scan(self):
         (self.root / ".semgrepignore").write_text("**/*\n")
         snapshot = Snapshot(self.root, self.snapshot.paths | {".semgrepignore"}, "a" * 40)
@@ -186,6 +211,8 @@ class ScannerTests(unittest.TestCase):
         with patch("app.services.scanner_suite.run_command", side_effect=fake_run) as run:
             result = asyncio.run(ScannerSuite().scan(self.snapshot))
         self.assertEqual(result.findings, [])
+        self.assertEqual(result.image_scans_total, 1)
+        self.assertEqual(result.image_scans_omitted, 0)
         self.assertEqual(run.call_count, 4)
         semgrep_args = next(
             call.args[0] for call in run.call_args_list if call.args[0][0] == "semgrep"
@@ -197,6 +224,24 @@ class ScannerTests(unittest.TestCase):
         for call in trivy_calls:
             args = call.args[0]
             self.assertEqual(args[args.index("--cache-backend") + 1], "fs")
+            self.assertIn("--skip-db-update", args)
+
+    def test_unavailable_image_scan_is_recorded_without_failing_core_scan(self):
+        async def fake_run(argv, **_):
+            if argv[0] == "semgrep":
+                return b'{"results": []}'
+            if argv[0] == "trufflehog":
+                return b""
+            if argv[:2] == ["trivy", "image"]:
+                raise AdapterError("scanner_unavailable", retryable=True)
+            return b'{"SchemaVersion": 2, "Results": []}'
+
+        with patch("app.services.scanner_suite.run_command", side_effect=fake_run):
+            result = asyncio.run(ScannerSuite().scan(self.snapshot))
+
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.image_scans_total, 1)
+        self.assertEqual(result.image_scans_omitted, 1)
 
     def test_scanner_pipeline_finishes_without_openai_key(self):
         metadata = ScanMetadata.model_construct(commit_sha="a" * 40)
@@ -223,6 +268,68 @@ class ScannerTests(unittest.TestCase):
             result = asyncio.run(pipeline.run(metadata))
         self.assertEqual(result.engine_version, "scanner-suite-test")
         self.assertFalse(roots[0].exists())
+
+    def test_scanner_pipeline_records_omitted_finding_count(self):
+        metadata = ScanMetadata.model_construct(commit_sha="a" * 40)
+        finding = Finding(
+            rule_id="test-rule",
+            file_path="app.py",
+            line=1,
+            severity="high",
+            message="Test finding.",
+        )
+
+        class FakeSnapshot:
+            async def fetch_into(self, metadata, root):
+                return Snapshot(root, frozenset({"app.py"}), metadata.commit_sha)
+
+        class FakeScanners:
+            async def scan(self, snapshot):
+                return ScanResult(
+                    findings=[finding],
+                    findings_omitted=12,
+                    engine_version="scanner-suite-test",
+                )
+
+        pipeline = ScannerPipeline(
+            snapshot=FakeSnapshot(), scanners=FakeScanners(), source=object(), engine=object()
+        )
+        with patch(
+            "app.services.scan_pipeline.get_settings",
+            return_value=SimpleNamespace(
+                ai_scanning_enabled=False, openai_api_key=None, scanner_service_url=None
+            ),
+        ):
+            result = asyncio.run(pipeline.run(metadata))
+
+        self.assertEqual(result.findings_omitted, 12)
+        self.assertEqual(result.coverage[0].reported_findings, 1)
+        self.assertEqual(result.coverage[0].omitted_findings, 12)
+        self.assertEqual(result.coverage[0].reason, "finding_limit")
+
+    def test_scanner_pipeline_persists_checkpoint_before_completion(self):
+        metadata = ScanMetadata.model_construct(commit_sha="a" * 40)
+        checkpoint_writer = AsyncMock()
+        snapshot = SimpleNamespace(fetch_into=AsyncMock(side_effect=lambda _, root:
+            Snapshot(root, frozenset({"app.py"}), metadata.commit_sha)))
+        scanners = SimpleNamespace(scan=AsyncMock(return_value=ScanResult(
+            findings=[], engine_version="scanner-suite-test"
+        )))
+        pipeline = ScannerPipeline(snapshot=snapshot, scanners=scanners, graph=None)
+        with patch(
+            "app.services.scan_pipeline.get_settings",
+            return_value=SimpleNamespace(
+                ai_scanning_enabled=False, openai_api_key=None, scanner_service_url=None
+            ),
+        ):
+            asyncio.run(pipeline.run(metadata, checkpoint_writer=checkpoint_writer))
+
+        checkpoint_writer.assert_awaited_once()
+        checkpoint = checkpoint_writer.await_args.args[0]
+        self.assertEqual(checkpoint.version, "scanner-v1")
+        self.assertEqual(checkpoint.commit_sha, metadata.commit_sha)
+        self.assertEqual(checkpoint.snapshot_paths, ["app.py"])
+        self.assertEqual(checkpoint.scanner_result.engine_version, "scanner-suite-test")
 
 
 if __name__ == "__main__":

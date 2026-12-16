@@ -70,10 +70,17 @@ updates the current PR to `passed` or `action_required` in one transaction. Exce
 store fixed error codes, not source, credentials or raw provider messages.
 
 Workers claim using `FOR UPDATE SKIP LOCKED`, lease jobs for five minutes, and use a
-fresh token per claim. Work has a 120-second timeout. An expired lease can be reclaimed;
+fresh token per claim. Work has a 240-second timeout. An expired lease can be reclaimed;
 a late/stale worker cannot publish results. Completion/failure and findings are atomic.
-Delivery is **at least once**: a crash can repeat source/provider work, so future external
-side effects must be idempotent. Transient network/timeout errors retry with backoff up
+Delivery is **at least once**. After the immutable snapshot, mandatory scanners, and
+optional graph ranking complete, the worker saves a bounded `scanner-v1` checkpoint.
+It contains normalized scanner results, snapshot paths, and path-only graph metadata,
+not repository source. A retry with a new valid lease restores that checkpoint and
+resumes at AI authorization/source acquisition instead of rerunning Semgrep, Trivy,
+and TruffleHog. Checkpoints are keyed to the job and commit, expire after 24 hours,
+and are removed after successful completion. Stale lease tokens cannot read or write
+them. A crash before checkpoint persistence can still repeat scanner work; provider
+calls are not checkpointed yet. Transient network/timeout errors retry with backoff up
 to three claims; exhausted leases/jobs become failed when the poller next sees them.
 Database failure while saving completion leaves the lease to expire and recover.
 
@@ -97,12 +104,14 @@ cd backend
 .venv/bin/pytest
 ```
 
-`supabase/tests/durable_scan_dispatch.sql` runs transactional queue checks after all
+`supabase/tests/durable_scan_dispatch.sql` runs transactional queue and checkpoint
+checks after all
 migrations in an otherwise empty **disposable test database**, then rolls back fixtures.
 Do not run it against a live queue: it invokes the global claim function. Use `psql -v
 ON_ERROR_STOP=1 -f supabase/tests/durable_scan_dispatch.sql` with your test database connection.
 It covers duplicate deliveries/revisions, wrong installations, stale results, expired
-leases, retry exhaustion and public access restrictions.
+leases, checkpoint lease rotation and cleanup, retry exhaustion, and public access
+restrictions.
 
 The synthetic webhook helper accepts `--repository-id`, `--installation-id`, and
 `--repository OWNER/NAME` for a trusted **test** mapping. A synthetic PR has fake SHAs;

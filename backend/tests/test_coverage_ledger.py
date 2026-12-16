@@ -53,3 +53,34 @@ def test_scanner_ledger_describes_acquired_snapshot_without_claiming_ai_read():
     assert all(item.outcome is CoverageFileOutcome.snapshot_acquired
                for item in coverage.files)
     assert coverage.read_files == []
+
+
+def test_scanner_ledger_records_bounded_finding_output():
+    coverage = scanner_coverage(
+        "a" * 40,
+        frozenset({"app.py"}),
+        reported_findings=500,
+        omitted_findings=189,
+    )
+    payload = coverage_payload(coverage)
+
+    assert coverage.status is CoverageStatus.complete
+    assert coverage.reason == "finding_limit"
+    assert coverage.scanner_stages["findings_output"] == "truncated"
+    assert payload["summary"]["reported_findings"] == 500
+    assert payload["summary"]["omitted_findings"] == 189
+
+
+def test_scanner_ledger_records_unavailable_image_scans_as_partial():
+    coverage = scanner_coverage(
+        "a" * 40,
+        frozenset({"Dockerfile"}),
+        image_scans_total=3,
+        image_scans_omitted=1,
+    )
+
+    assert coverage.status is CoverageStatus.partial
+    assert coverage.reason == "image_scan_unavailable"
+    assert coverage.scanner_stages["trivy_base_images"] == "partial"
+    assert coverage.scanner_stages["trivy_base_images_total"] == "3"
+    assert coverage.scanner_stages["trivy_base_images_omitted"] == "1"

@@ -28,7 +28,7 @@ Selection uses imports, matching file names, and directory proximity. This is a
 context hint, not a guarantee that every relevant file was selected. The prompt's
 `auto_context.included` entries show what was supplied; `auto_context.omitted`
 shows files skipped by file or size limits. `coverage_pending` lists changed files
-the model must request with `read_file` before submitting an empty final answer.
+the model must request completely with `read_file` before submitting any final answer.
 Every manual review must also make at least one successful `read_file` tool call
 before any final answer, even when all changed files were supplied automatically.
 The backend rejects an early final answer with HTTP 422 and keeps the review active.
@@ -36,7 +36,7 @@ Large text files are returned in numbered chunks. When a tool result includes
 `next_start_line`, ask the AI to request `read_file` again with the same path
 and `start_line` set to that number. A changed file stays in `coverage_pending`
 until all its chunks have been supplied. Files that cannot be read within the
-tool or source-size limits cannot finish clean. Paste the request into one AI
+tool or source-size limits cannot finish the review. Paste the request into one AI
 conversation. Paste its
 JSON response back into the screen. The backend validates the reply and either
 fetches a tool result or commits final findings. Repeat until the final response.

@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from app.core.config import get_settings
 from app.database.supabase_client import get_service_client
-from app.models.dispatch import ScanJob, ScanResult
+from app.models.dispatch import ScanJob, ScannerStageCheckpoint, ScanResult
 from app.models.schemas import CoverageStatus
 from app.services.adapter_errors import AdapterError
 from app.services.ai_service import AIServiceUnavailable
@@ -28,6 +28,54 @@ logger = logging.getLogger(__name__)
 class ScanQueue:
     def claim(self) -> dict | None:
         return get_service_client().rpc("claim_scan_job").execute().data
+
+    def load_scanner_checkpoint(
+        self, job_id: str, lease_token: str, commit_sha: str
+    ) -> ScannerStageCheckpoint | None:
+        data = (
+            get_service_client()
+            .rpc(
+                "get_scanner_stage_checkpoint",
+                {
+                    "p_job_id": job_id,
+                    "p_lease_token": lease_token,
+                    "p_commit_sha": commit_sha,
+                },
+            )
+            .execute()
+            .data
+        )
+        return ScannerStageCheckpoint.model_validate(data) if data is not None else None
+
+    def save_scanner_checkpoint(
+        self, job_id: str, lease_token: str, checkpoint: ScannerStageCheckpoint
+    ) -> bool:
+        return (
+            get_service_client()
+            .rpc(
+                "put_scanner_stage_checkpoint",
+                {
+                    "p_job_id": job_id,
+                    "p_lease_token": lease_token,
+                    "p_checkpoint": checkpoint.model_dump(mode="json"),
+                },
+            )
+            .execute()
+            .data
+            is True
+        )
+
+    def clear_scanner_checkpoint(self, job_id: str, commit_sha: str) -> bool:
+        return (
+            get_service_client()
+            .rpc(
+                "clear_scanner_stage_checkpoint",
+                {"p_job_id": job_id, "p_commit_sha": commit_sha},
+            )
+            .execute()
+            .data
+            is True
+        )
 
     def finish(
         self,
@@ -76,10 +124,17 @@ class ScanQueue:
                     logger.warning("Graph hints were not accepted for completed scan")
             except Exception:
                 logger.warning("Graph hints unavailable for completed scan")
+        if accepted and result and error is None:
+            try:
+                if not self.clear_scanner_checkpoint(job_id, commit_sha):
+                    logger.warning("Scanner checkpoint cleanup was not accepted")
+            except Exception:
+                # The completed result is authoritative; expiry remains a safe fallback.
+                logger.warning("Scanner checkpoint cleanup unavailable")
         return accepted
 
 
-async def process_one(queue: ScanQueue, pipeline: ScanPipeline) -> bool:
+async def process_one(queue: ScanQueue, pipeline: ScanPipeline | ScannerPipeline) -> bool:
     raw = await asyncio.to_thread(queue.claim)
     if not raw:
         return False
@@ -89,12 +144,38 @@ async def process_one(queue: ScanQueue, pipeline: ScanPipeline) -> bool:
     try:
         job = ScanJob.model_validate(raw)
         # Keep the hard work deadline inside the 300-second DB lease.
-        result = await asyncio.wait_for(pipeline.run(job.payload), timeout=240)
+        if isinstance(pipeline, ScannerPipeline):
+            async def run_scanner_pipeline():
+                checkpoint = await asyncio.to_thread(
+                    queue.load_scanner_checkpoint,
+                    str(job.id),
+                    str(job.lease_token),
+                    job.payload.commit_sha,
+                )
+
+                async def save_checkpoint(value: ScannerStageCheckpoint) -> None:
+                    saved = await asyncio.to_thread(
+                        queue.save_scanner_checkpoint,
+                        str(job.id),
+                        str(job.lease_token),
+                        value,
+                    )
+                    if not saved:
+                        raise AdapterError("upstream_unavailable", retryable=True)
+
+                return await pipeline.run(
+                    job.payload,
+                    scanner_checkpoint=checkpoint,
+                    checkpoint_writer=save_checkpoint,
+                )
+
+            result = await asyncio.wait_for(run_scanner_pipeline(), timeout=240)
+        else:
+            result = await asyncio.wait_for(pipeline.run(job.payload), timeout=240)
         accepted_modes = {
             item.mode for item in result.coverage
             if item.commit_sha == job.payload.commit_sha
-            and (item.status is CoverageStatus.complete
-                 or (result.findings and item.status is CoverageStatus.partial))
+            and item.status in {CoverageStatus.complete, CoverageStatus.partial}
         }
         if result.review_mode not in accepted_modes:
             raise AdapterError("source_incomplete")
@@ -137,9 +218,12 @@ async def run(once: bool = False) -> None:
     while True:
         try:
             processed = await process_one(queue, pipeline)
-        except Exception:
+        except Exception as exc:
             # Do not log exception text, queued metadata, tokens, diffs or findings.
-            logger.error("Queue operation failed; any held lease will expire")
+            logger.error(
+                "Queue operation failed type=%s; any held lease will expire",
+                type(exc).__name__,
+            )
             if once:
                 raise SystemExit(1) from None
             processed = False

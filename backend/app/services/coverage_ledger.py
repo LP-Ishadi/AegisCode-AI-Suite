@@ -9,11 +9,29 @@ from app.models.schemas import (
 )
 
 
-def scanner_coverage(commit_sha: str, paths: set[str] | frozenset[str]) -> ReviewCoverage:
+def scanner_coverage(
+    commit_sha: str,
+    paths: set[str] | frozenset[str],
+    *,
+    reported_findings: int | None = None,
+    omitted_findings: int = 0,
+    image_scans_total: int = 0,
+    image_scans_omitted: int = 0,
+) -> ReviewCoverage:
     ordered = sorted(paths)
+    truncated = omitted_findings > 0
+    images_partial = image_scans_omitted > 0
+    if images_partial and truncated:
+        reason = "scanner_limits"
+    elif images_partial:
+        reason = "image_scan_unavailable"
+    elif truncated:
+        reason = "finding_limit"
+    else:
+        reason = None
     return ReviewCoverage(
         mode=ReviewMode.scanner_only,
-        status=CoverageStatus.complete,
+        status=CoverageStatus.partial if images_partial else CoverageStatus.complete,
         commit_sha=commit_sha,
         selected_files=ordered,
         supplied_files=ordered,
@@ -22,10 +40,17 @@ def scanner_coverage(commit_sha: str, paths: set[str] | frozenset[str]) -> Revie
             "semgrep": "completed",
             "trivy_filesystem": "completed",
             "trufflehog": "completed",
-            "trivy_base_images": "completed",
+            "trivy_base_images": "partial" if images_partial else "completed",
+            "trivy_base_images_total": str(image_scans_total),
+            "trivy_base_images_omitted": str(image_scans_omitted),
+            "findings_output": "truncated" if truncated else "complete",
         },
         files=[CoverageFile(path=path, outcome=CoverageFileOutcome.snapshot_acquired)
                for path in ordered],
+        reason=reason,
+        selection="severity_then_location" if truncated else None,
+        reported_findings=reported_findings,
+        omitted_findings=omitted_findings,
     )
 
 
@@ -114,6 +139,8 @@ def coverage_payload(coverage: ReviewCoverage) -> dict:
             "scope": "bounded_selected_files",
             "selection": coverage.selection,
             "graph_status": coverage.graph_status,
+            "reported_findings": coverage.reported_findings,
+            "omitted_findings": coverage.omitted_findings,
         },
         "files": [item.model_dump(mode="json") for item in coverage.files],
     }

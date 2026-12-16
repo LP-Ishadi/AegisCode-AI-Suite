@@ -81,6 +81,17 @@ begin
     then raise exception 'Failed scan appeared clean'; end if;
   insert into public.manual_reviews(id,organization_id,scan_id,prompt,created_by)
     values (review_id,org_id,v_scan_id,'{}'::jsonb,user_id);
+  begin
+    perform public.advance_manual_review_v2(review_id,0,'final',
+      '{"kind":"final","findings":[{"rule_id":"test.partial"}]}'::jsonb,
+      '{}'::jsonb,'{"status":"completed"}'::jsonb,
+      '[{"rule_id":"test.partial"}]'::jsonb,
+      jsonb_build_object('mode','manual','status','partial',
+      'commit_sha',sha,'summary','{}'::jsonb,'files','[]'::jsonb));
+    raise exception 'Partial manual final with findings accepted';
+  exception when raise_exception then
+    if sqlerrm <> 'Invalid manual coverage' then raise; end if;
+  end;
   if not public.advance_manual_review_v2(review_id,0,'final',
       '{"kind":"final","findings":[]}'::jsonb,'{}'::jsonb,
       '{"status":"completed"}'::jsonb,'[]'::jsonb,
@@ -121,6 +132,36 @@ begin
   if (select count(*) from public.finding_evidence e join public.findings f
       on f.id = e.finding_id where f.scan_id = v_scan_id) <> 1
     then raise exception 'AI citation was not persisted'; end if;
+
+  pr_id := gen_random_uuid();
+  v_scan_id := gen_random_uuid();
+  job_id := gen_random_uuid();
+  lease_id := gen_random_uuid();
+  insert into public.pull_requests(id,organization_id,repository_id,number,title,
+    author,head_sha,status)
+    values (pr_id,org_id,repo_id,4,'Partial image coverage test','test',sha,'scanning');
+  insert into public.scans(id,organization_id,pull_request_id,commit_sha,status)
+    values (v_scan_id,org_id,pr_id,sha,'running');
+  update public.pull_requests set latest_scan_id = v_scan_id where id = pr_id;
+  insert into public.scan_jobs(id,organization_id,scan_id,dedup_key,payload,
+    status,attempts,lease_token,lease_expires_at)
+    values (job_id,org_id,v_scan_id,'coverage-ledger-partial-image','{}','running',1,
+      lease_id,now() + interval '5 minutes');
+  if not public.finish_scan_job_v3(job_id,lease_id,jsonb_build_array(
+      jsonb_build_object('rule_id','test.scanner','file_path','Dockerfile','line',1,
+      'severity','high','message','Scanner finding')),
+    'test',null,false,'automated',jsonb_build_array(
+      jsonb_build_object('mode','scanner_only','status','partial','commit_sha',sha,
+        'summary',jsonb_build_object('reason','image_scan_unavailable'),
+        'files','[]'::jsonb),
+      jsonb_build_object('mode','automated','status','complete','commit_sha',sha,
+        'summary','{}'::jsonb,'files','[]'::jsonb))) then
+    raise exception 'Partial image coverage with findings rejected';
+  end if;
+  if (select status from public.scans where id = v_scan_id) <> 'completed'
+    or (select status from public.review_coverage where scan_id = v_scan_id
+      and review_mode = 'scanner_only') <> 'partial'
+    then raise exception 'Partial image coverage was not preserved'; end if;
   if has_function_privilege('authenticated',
     'public.finish_scan_job_v3(uuid,uuid,jsonb,text,text,boolean,text,jsonb)','execute')
     or has_table_privilege('authenticated','public.review_coverage_files','insert')

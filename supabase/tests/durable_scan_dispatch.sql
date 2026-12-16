@@ -6,7 +6,8 @@ do $$
 declare
   oid uuid := gen_random_uuid(); rid uuid; did uuid := gen_random_uuid();
   payload jsonb; first_result jsonb; newer_result jsonb; job jsonb; newer_job jsonb;
-  stale_token uuid; val text; total integer;
+  checkpoint jsonb;
+  stale_token uuid; val text; total integer; checkpoint_cleared boolean;
 begin
   insert into public.organizations(id,name) values(oid,'dispatch-tests');
   insert into public.repositories(organization_id,github_id,github_installation_id,full_name)
@@ -58,17 +59,51 @@ begin
   end if;
 
   newer_job := public.claim_scan_job();
+  checkpoint := jsonb_build_object(
+    'version','scanner-v1','commit_sha',repeat('c',40),
+    'scanner_result',jsonb_build_object(
+      'findings','[]'::jsonb,'findings_omitted',0,'image_scans_total',0,
+      'image_scans_omitted',0,'engine_version','scanner-test',
+      'review_mode','scanner_only','coverage','[]'::jsonb,'context_graph','null'::jsonb),
+    'snapshot_paths',jsonb_build_array('api.py'),'graph_result','null'::jsonb);
+  if public.put_scanner_stage_checkpoint(
+      (newer_job->>'id')::uuid,gen_random_uuid(),checkpoint) then
+    raise exception 'Checkpoint accepted a stale lease';
+  end if;
+  if not public.put_scanner_stage_checkpoint(
+      (newer_job->>'id')::uuid,(newer_job->>'lease_token')::uuid,checkpoint) then
+    raise exception 'Checkpoint was not saved';
+  end if;
   stale_token := (newer_job->>'lease_token')::uuid;
   update public.scan_jobs set lease_expires_at=now()-interval '1 second'
     where id=(newer_job->>'id')::uuid;
   newer_job := public.claim_scan_job();
   if newer_job->>'lease_token'=stale_token::text then raise exception 'Lease not rotated'; end if;
+  if public.get_scanner_stage_checkpoint(
+      (newer_job->>'id')::uuid,stale_token,repeat('c',40)) is not null then
+    raise exception 'Checkpoint accepted an expired lease';
+  end if;
+  if public.get_scanner_stage_checkpoint(
+      (newer_job->>'id')::uuid,(newer_job->>'lease_token')::uuid,repeat('c',40)
+    )->>'version' <> 'scanner-v1' then
+    raise exception 'Checkpoint did not survive lease rotation';
+  end if;
   if public.finish_scan_job((newer_job->>'id')::uuid,stale_token,'[]','test-engine') then
     raise exception 'Expired lease completion accepted';
   end if;
   perform public.finish_scan_job((newer_job->>'id')::uuid,(newer_job->>'lease_token')::uuid,
     '[{"rule_id":"current","file_path":"api.py","line":12,"severity":"high","message":"finding"}]',
     'test-engine');
+  checkpoint_cleared := public.clear_scanner_stage_checkpoint(
+    (newer_job->>'id')::uuid,repeat('c',40));
+  if not checkpoint_cleared
+    or exists(select 1 from public.scanner_stage_checkpoints
+      where job_id=(newer_job->>'id')::uuid) then
+    raise exception 'Terminal checkpoint cleanup failed: cleared=%, job_status=%, scan_commit=%',
+      checkpoint_cleared,
+      (select status from public.scan_jobs where id=(newer_job->>'id')::uuid),
+      (select commit_sha from public.scans where id=(newer_job->>'scan_id')::uuid);
+  end if;
   select status into val from public.pull_requests where repository_id=rid;
   if val <> 'action_required' then raise exception 'Current result not applied'; end if;
   if public.finish_scan_job((newer_job->>'id')::uuid,(newer_job->>'lease_token')::uuid,'[]','test-engine') then
@@ -120,6 +155,11 @@ begin
   end if;
   if has_table_privilege('authenticated','public.scan_jobs','select') then
     raise exception 'Queue table exposed';
+  end if;
+  if has_table_privilege('authenticated','public.scanner_stage_checkpoints','select')
+    or has_function_privilege('authenticated',
+      'public.get_scanner_stage_checkpoint(uuid,uuid,text)','execute') then
+    raise exception 'Scanner checkpoint exposed';
   end if;
   raise notice 'PASS: atomic enqueue, mapping, dedup, leases, results, stale events, retries, grants';
 end;

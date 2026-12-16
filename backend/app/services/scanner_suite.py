@@ -14,6 +14,9 @@ from app.services.redaction import redact
 from app.services.repository_snapshot import Snapshot
 
 OUTPUT_LIMIT = 8_000_000
+IMAGE_SCAN_TIMEOUT = 30
+IMAGE_SCAN_BUDGET = 90
+MAX_FINDINGS = 500
 RULES = Path("/opt/aegis/rules/aegis.yaml")
 SAFE_ID = re.compile(r"[^A-Za-z0-9_.:-]+")
 FROM_LINE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", re.IGNORECASE)
@@ -21,6 +24,13 @@ IMAGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,254}$")
 PUBLIC_REGISTRIES = {"docker.io", "index.docker.io", "ghcr.io", "quay.io", "registry.k8s.io"}
 SCRATCH_ROOT = Path("/cache")
 TRIVY_LOCK = asyncio.Lock()
+SEVERITY_ORDER = {
+    Severity.critical: 0,
+    Severity.high: 1,
+    Severity.medium: 2,
+    Severity.low: 3,
+    Severity.info: 4,
+}
 
 
 def allowed_image_reference(reference: str) -> bool:
@@ -70,6 +80,29 @@ def finding(rule: str, path: str, line: int, level: str, message: str) -> Findin
         severity=severity(level),
         message=redact(message)[:8000],
     )
+
+
+def finding_priority(item: Finding) -> tuple:
+    return (
+        SEVERITY_ORDER[item.severity],
+        item.file_path,
+        item.line,
+        item.rule_id,
+        item.message,
+    )
+
+
+def bounded_findings(findings: list[Finding]) -> tuple[list[Finding], int]:
+    """Deduplicate, order deterministically by risk, and bound persisted output."""
+    unique: dict[tuple[str, str, int], Finding] = {}
+    for item in findings:
+        key = (item.rule_id, item.file_path, item.line)
+        current = unique.get(key)
+        if current is None or finding_priority(item) < finding_priority(current):
+            unique[key] = item
+    ordered = sorted(unique.values(), key=finding_priority)
+    omitted = max(0, len(ordered) - MAX_FINDINGS)
+    return ordered[:MAX_FINDINGS], omitted
 
 
 @lru_cache(maxsize=1)
@@ -287,11 +320,11 @@ class ScannerSuite:
             raise AdapterError("source_incomplete")
         image_refs = image_references(snapshot)
         unique_images = sorted({reference for _, _, reference in image_refs})
-        async def trivy_command(argv: list[str]) -> bytes:
+        async def trivy_command(argv: list[str], *, timeout: int = 75) -> bytes:
             # The filesystem cache retains analyzed image layers across scans.
             # Serialize all requests because Trivy's cache database uses a lock.
             async with TRIVY_LOCK:
-                return await run_command(argv, timeout=75)
+                return await run_command(argv, timeout=timeout)
 
         commands = [
             run_command(
@@ -319,6 +352,10 @@ class ScannerSuite:
                     "json",
                     "--cache-backend",
                     "fs",
+                    # The scanner container starts only after the shared
+                    # vulnerability database has been prepared. Never spend a
+                    # PR job's bounded runtime checking or downloading it.
+                    "--skip-db-update",
                     "--quiet",
                     "--disable-telemetry",
                     root,
@@ -328,29 +365,9 @@ class ScannerSuite:
                 ["trufflehog", "--no-verification", "--no-update", "--json", "filesystem", root]
             ),
         ]
-        for reference in unique_images:
-            commands.append(
-                trivy_command(
-                    [
-                        "trivy",
-                        "image",
-                        "--image-src",
-                        "remote",
-                        "--scanners",
-                        "vuln",
-                        "--format",
-                        "json",
-                        "--cache-backend",
-                        "fs",
-                        "--quiet",
-                        "--disable-telemetry",
-                        reference,
-                    ],
-                )
-            )
         tasks = [asyncio.create_task(command) for command in commands]
         try:
-            semgrep, trivy, trufflehog, *images = await asyncio.gather(*tasks)
+            semgrep, trivy, trufflehog = await asyncio.gather(*tasks)
         except BaseException:
             for task in tasks:
                 task.cancel()
@@ -362,16 +379,51 @@ class ScannerSuite:
                 + parse_trivy(json.loads(trivy), snapshot)
                 + parse_trufflehog(trufflehog, snapshot)
             )
-            image_results = dict(zip(unique_images, images, strict=True))
+            image_results: dict[str, bytes] = {}
+            image_scans_omitted = 0
+            deadline = asyncio.get_running_loop().time() + IMAGE_SCAN_BUDGET
+            for index, reference in enumerate(unique_images):
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    image_scans_omitted += len(unique_images) - index
+                    break
+                try:
+                    image_results[reference] = await trivy_command(
+                        [
+                            "trivy",
+                            "image",
+                            "--image-src",
+                            "remote",
+                            "--scanners",
+                            "vuln",
+                            "--format",
+                            "json",
+                            "--cache-backend",
+                            "fs",
+                            "--skip-db-update",
+                            "--quiet",
+                            "--disable-telemetry",
+                            reference,
+                        ],
+                        timeout=max(1, min(IMAGE_SCAN_TIMEOUT, int(remaining))),
+                    )
+                except AdapterError as exc:
+                    if not exc.retryable:
+                        raise
+                    image_scans_omitted += 1
             for path, line, reference in image_refs:
+                if reference not in image_results:
+                    continue
                 findings.extend(
                     parse_trivy_image(json.loads(image_results[reference]), path, line, reference)
                 )
         except (KeyError, TypeError, ValueError):
             raise AdapterError("scanner_unavailable") from None
-        if len(findings) > 500:
-            raise AdapterError("scanner_unavailable")
-        unique = {(f.rule_id, f.file_path, f.line): f for f in findings}
+        retained, omitted = bounded_findings(findings)
         return ScanResult(
-            findings=list(unique.values()), engine_version="semgrep+trivy+trufflehog/v1"
+            findings=retained,
+            findings_omitted=omitted,
+            image_scans_total=len(unique_images),
+            image_scans_omitted=image_scans_omitted,
+            engine_version="semgrep+trivy+trufflehog/v1",
         )
