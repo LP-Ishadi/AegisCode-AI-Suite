@@ -256,11 +256,15 @@ backend and worker.
    malformed JSON, unavailable provider, and prompt-injection cases using
    mocked clients. Provider adapters are implemented and mocked tests pass;
    live provider testing still requires an operator-supplied key or local model.
-   Groq sends the bounded diff only in the first stateless request. Every Groq
-   request is counted with the GPT-OSS tokenizer, including tool or final-schema
-   input and reserved output, and is rejected locally when it exceeds the safe
-   request budget. Resumable file/hunk batches and rolling TPM control remain
-   part of the later orchestration work.
+   Groq now parses the redacted diff into complete file/hunk units and packs them
+   into at most four tokenizer-measured batches. Each batch is sent once, its
+   bounded candidate findings are carried to the final structured request, and
+   subsequent tool requests omit the diff. Every Groq request is counted with the
+   GPT-OSS tokenizer, including tool or final-schema input and reserved output,
+   and is rejected locally when it exceeds the safe request budget. A rolling
+   8,000-token, 60-second worker window controls TPM bursts and reconciles reserved
+   output against reported actual usage. AI batch checkpoints and cross-process
+   quota coordination remain part of later orchestration work.
 6. **Resumable AI orchestration.** Split long AI review from the scan lease.
    Test crash/retry, stale lease, changed PR commit, duplicate webhook, and
    exhausted budgets. Preserve the original scanner outcome.
