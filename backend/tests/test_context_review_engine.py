@@ -14,10 +14,14 @@ from app.services.adapter_errors import AdapterError
 from app.services.ai_providers import selected_provider
 from app.services.context_review_engine import (
     GROQ_FINAL_MAX_TOKENS,
+    GROQ_OMITTED_DIFF_MESSAGE,
+    GROQ_REQUEST_TOKEN_BUDGET,
     GROQ_SCANNER_SAMPLE_LIMIT,
     GROQ_TOOL_MAX_TOKENS,
     ContextReviewEngine,
     compact_groq_request,
+    groq_request_token_count,
+    require_groq_token_budget,
 )
 from app.services.manual_review import RepositoryTools, prepared_prompt, prompt
 from app.services.repository_snapshot import Snapshot
@@ -182,12 +186,45 @@ def test_groq_uses_native_tools_then_strict_final_schema():
     }
     assert "response_format" not in tool_request
     assert tool_request["max_tokens"] == GROQ_TOOL_MAX_TOKENS
+    assert (
+        groq_request_token_count(
+            tool_request["messages"], tools=tool_request["tools"]
+        ) + tool_request["max_tokens"]
+        <= GROQ_REQUEST_TOKEN_BUDGET
+    )
     assert "system" not in json.loads(tool_request["messages"][1]["content"])
     assert "tools" not in final_request
     assert final_request["response_format"]["type"] == "json_schema"
     assert final_request["response_format"]["json_schema"]["strict"] is True
     assert final_request["max_tokens"] == GROQ_FINAL_MAX_TOKENS
+    assert (
+        groq_request_token_count(
+            final_request["messages"],
+            response_format=final_request["response_format"],
+        ) + final_request["max_tokens"]
+        <= GROQ_REQUEST_TOKEN_BUDGET
+    )
     tools.execute.assert_awaited_once()
+
+
+def test_groq_token_preflight_rejects_oversized_request_before_provider_call():
+    messages = [{
+        "role": "user",
+        "content": "security finding evidence " * GROQ_REQUEST_TOKEN_BUDGET,
+    }]
+    with pytest.raises(AdapterError) as error:
+        require_groq_token_budget(
+            messages,
+            phase="native_tool",
+            reserved_output_tokens=GROQ_TOOL_MAX_TOKENS,
+            tools=[],
+        )
+    assert error.value.code == "source_incomplete"
+
+
+def test_groq_token_preflight_treats_control_token_text_as_untrusted_data():
+    messages = [{"role": "user", "content": "changed text <|end|> remains data"}]
+    assert groq_request_token_count(messages) > 0
 
 
 def test_groq_compaction_marks_removed_changed_context_pending():
@@ -321,6 +358,75 @@ def test_untrusted_pr_text_stays_out_of_provider_system_message():
     first_messages = client.chat.completions.create.await_args_list[0].kwargs["messages"]
     assert marker not in first_messages[0]["content"]
     assert marker in first_messages[1]["content"]
+    final_messages = client.chat.completions.create.await_args_list[1].kwargs["messages"]
+    assert marker not in json.dumps(final_messages)
+    assert GROQ_OMITTED_DIFF_MESSAGE in final_messages[1]["content"]
+
+
+def test_groq_sends_full_diff_only_in_first_tool_request():
+    meta, source, tools, _ = review_fixture()
+    marker = "FULL-DIFF-MARKER"
+    source.diff = marker
+    request = prompt(meta, source.diff, step=0, evidence_scope={
+        "commit": meta.commit_sha,
+        "diff_lines": {},
+        "auto_context_paths": [],
+        "read_file_paths": [],
+    })
+    config = settings()
+    config.ai_provider = "groq"
+    config.groq_api_key = SecretStr("fake-groq-key")
+    list_call = SimpleNamespace(function=SimpleNamespace(
+        name="list_files", arguments="{}"
+    ))
+    read_call = SimpleNamespace(function=SimpleNamespace(
+        name="read_file", arguments=json.dumps({"path": "app/auth.py"})
+    ))
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(side_effect=[
+        SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="tool_calls",
+            message=SimpleNamespace(content=None, tool_calls=[list_call]),
+        )]),
+        SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="tool_calls",
+            message=SimpleNamespace(content=None, tool_calls=[read_call]),
+        )]),
+        SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="stop",
+            message=SimpleNamespace(
+                content='{"kind":"final","findings":[]}', tool_calls=None
+            ),
+        )]),
+    ])
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    tools.execute = AsyncMock(side_effect=[
+        {"paths": ["app/auth.py"]},
+        {"path": "app/auth.py", "commit": meta.commit_sha, "content": "pass"},
+    ])
+    with (
+        patch("app.services.context_review_engine.RepositoryTools", return_value=tools),
+        patch(
+            "app.services.context_review_engine.prepared_prompt",
+            new=AsyncMock(return_value=request),
+        ),
+        patch(
+            "app.services.context_review_engine.checked_findings",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        asyncio.run(ContextReviewEngine(
+            config, client_factory=lambda **_: client
+        ).analyze(meta, source, []))
+
+    request_bodies = [
+        call.kwargs["messages"][1]["content"]
+        for call in client.chat.completions.create.await_args_list
+    ]
+    assert marker in request_bodies[0]
+    assert all(marker not in body for body in request_bodies[1:])
+    assert all(GROQ_OMITTED_DIFF_MESSAGE in body for body in request_bodies[1:])
 
 
 def test_missing_selected_provider_key_fails_closed():

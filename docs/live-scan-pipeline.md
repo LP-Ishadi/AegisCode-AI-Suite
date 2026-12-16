@@ -85,7 +85,14 @@ The same bounded prompts, file tools, and finding checks apply to each provider.
 Source redaction is best-effort; cloud providers receive potentially proprietary
 code. OpenAI requests set `store=False`, which does not promise zero provider
 retention. The automated loop currently allows at most five model steps and is
-not yet a resumable AI job. The separate worker runs Semgrep, Trivy, and
+not yet a resumable AI job. Groq sends the bounded PR diff only in its first
+request; later requests explicitly omit it and use repository tools. Before every
+Groq request, the worker counts serialized messages plus tool or response schemas
+with the GPT-OSS tokenizer and reserves the requested output tokens. A request over
+the fixed safe budget fails closed as `source_incomplete`; file/hunk batching and a
+rolling per-minute budget are separate follow-up work. The tokenizer vocabulary is
+cached in the worker image, so request preflight does not need runtime network access.
+The separate worker runs Semgrep, Trivy, and
 TruffleHog when started through Docker Compose; see [scanner suite](scanner-suite.md).
 
 Rebuild and recreate the containers:
@@ -175,8 +182,9 @@ for a running/completed scan or an older revision. Never manually reset a runnin
 - `github_configuration` / `github_access_denied`: invalid key, permissions, inaccessible
   commit/repo, or installation removed; verify GitHub App setup.
 - `ai_configuration`: missing selected-provider key/model or unsupported model/request.
-- `source_incomplete`: comparison exceeds bounds, commits are paginated, or any patch is
-  binary, missing, truncated or unsupported. No partial review is reported as clean.
+- `source_incomplete`: comparison or Groq token preflight exceeds bounds, commits are
+  paginated, or any patch is binary, missing, truncated or unsupported. No partial
+  review is reported as clean.
 - `invalid_ai_output`: refusal, incomplete response or findings outside supplied paths/lines.
 - `upstream_unavailable` / `timeout`: retryable network/provider error, up to three attempts.
 

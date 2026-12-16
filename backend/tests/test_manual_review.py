@@ -20,7 +20,7 @@ from app.services.manual_review import (
     automatic_context,
     prompt,
     record_file_read,
-    require_context_for_clean,
+    require_context_for_final,
     require_file_read,
 )
 
@@ -163,6 +163,62 @@ class ManualReviewTests(unittest.TestCase):
                 asyncio.run(manual_reviews.submit_response(review_id, submission, object()))
         self.assertEqual(error.exception.status_code, 422)
         self.assertIn("read_file", error.exception.detail)
+        service.assert_not_called()
+
+    def test_final_with_findings_is_rejected_while_changed_files_are_pending(self):
+        review_id = UUID("11111111-1111-1111-1111-111111111111")
+        scan_id = UUID("22222222-2222-2222-2222-222222222222")
+        commit = "a" * 40
+        review = {
+            "scan_id": str(scan_id),
+            "status": "active",
+            "step": 1,
+            "prompt": {
+                "coverage_pending": ["app/large.py"],
+                "file_read_completed": True,
+                "evidence_scope": {
+                    "commit": commit,
+                    "diff_lines": {"app/large.py": [[1, 2]]},
+                    "auto_context_paths": [],
+                    "read_file_paths": [],
+                },
+            },
+        }
+        submission = manual_reviews.Submission.model_validate({
+            "step": 1,
+            "response": {
+                "kind": "final",
+                "findings": [{
+                    "rule_id": "security.issue",
+                    "file_path": "app/large.py",
+                    "line": 1,
+                    "severity": "medium",
+                    "message": "A concrete finding",
+                    "evidence": [{
+                        "commit_sha": commit,
+                        "file_path": "app/large.py",
+                        "line": 1,
+                        "role": "vulnerable statement",
+                        "source": "diff",
+                        "line_excerpt": "unsafe_call()",
+                    }],
+                }],
+            },
+        })
+        tools = MagicMock()
+        tools.ready = AsyncMock()
+        with (
+            patch.object(manual_reviews, "load_review", return_value=review),
+            patch.object(manual_reviews, "metadata_for_scan", return_value=object()),
+            patch.object(manual_reviews, "RepositoryTools", return_value=tools),
+            patch.object(manual_reviews, "checked_findings", new=AsyncMock()) as checked,
+            patch.object(manual_reviews, "get_service_client") as service,
+        ):
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(manual_reviews.submit_response(review_id, submission, object()))
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertIn("pending changed files", error.exception.detail)
+        checked.assert_not_awaited()
         service.assert_not_called()
 
     def test_successful_read_file_allows_final(self):
@@ -362,8 +418,8 @@ class ManualReviewTests(unittest.TestCase):
         )
         self.assertEqual(request["coverage_pending"], ["app/large.py"])
         with self.assertRaisesRegex(ValueError, "pending changed files"):
-            require_context_for_clean([], request["coverage_pending"])
-        require_context_for_clean([], [])
+            require_context_for_final(request["coverage_pending"])
+        require_context_for_final([])
 
     def test_concurrent_start_reuses_review_created_by_first_request(self):
         class ReviewTable:

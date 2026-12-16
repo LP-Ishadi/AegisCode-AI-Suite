@@ -4,8 +4,10 @@ import asyncio
 import json
 import logging
 from copy import deepcopy
+from functools import lru_cache
 from typing import Literal
 
+import tiktoken
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from pydantic import Field, ValidationError
 
@@ -24,7 +26,7 @@ from app.services.manual_review import (
     prepared_prompt,
     prompt,
     record_file_read,
-    require_context_for_clean,
+    require_context_for_final,
     require_file_read,
 )
 
@@ -37,6 +39,13 @@ GROQ_SCANNER_MESSAGE_CHARS = 240
 GROQ_LOCAL_FINDING_LIMIT = 8
 GROQ_TOOL_MAX_TOKENS = 512
 GROQ_FINAL_MAX_TOKENS = 2_000
+GROQ_REQUEST_TOKEN_BUDGET = 7_500
+GROQ_TOKEN_ENCODING = "o200k_harmony"
+GROQ_MESSAGE_OVERHEAD_TOKENS = 32
+GROQ_OMITTED_DIFF_MESSAGE = (
+    "Omitted after the first provider request to preserve the token budget. "
+    "Use repository tools for any source needed now."
+)
 logger = logging.getLogger(__name__)
 GROQ_TOOLS = [
     {
@@ -93,6 +102,56 @@ def strict_json_schema(value):
     if isinstance(value, list):
         return [strict_json_schema(item) for item in value]
     return value
+
+
+@lru_cache
+def groq_token_encoding():
+    """Load the tokenizer used by GPT-OSS once per worker process."""
+    return tiktoken.get_encoding(GROQ_TOKEN_ENCODING)
+
+
+def groq_request_token_count(
+    messages: list[dict],
+    *,
+    tools: list[dict] | None = None,
+    response_format: dict | None = None,
+) -> int:
+    """Count serialized Groq input, including registered tools or output schema."""
+    payload: dict = {"messages": messages}
+    if tools is not None:
+        payload["tools"] = tools
+    if response_format is not None:
+        payload["response_format"] = response_format
+    serialized = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    # Repository text is untrusted and may contain strings that resemble model
+    # control tokens. Count them as ordinary text; never interpret them locally.
+    token_ids = groq_token_encoding().encode(serialized, disallowed_special=())
+    return len(token_ids) + GROQ_MESSAGE_OVERHEAD_TOKENS
+
+
+def require_groq_token_budget(
+    messages: list[dict],
+    *,
+    phase: str,
+    reserved_output_tokens: int,
+    tools: list[dict] | None = None,
+    response_format: dict | None = None,
+) -> int:
+    """Fail closed before a request that cannot fit the bounded Groq budget."""
+    input_tokens = groq_request_token_count(
+        messages, tools=tools, response_format=response_format
+    )
+    if input_tokens + reserved_output_tokens > GROQ_REQUEST_TOKEN_BUDGET:
+        logger.warning(
+            "Groq token preflight rejected phase=%s input_tokens=%s "
+            "reserved_output_tokens=%s budget=%s",
+            phase,
+            input_tokens,
+            reserved_output_tokens,
+            GROQ_REQUEST_TOKEN_BUDGET,
+        )
+        raise AdapterError("source_incomplete")
+    return input_tokens
 
 
 def compact_groq_request(request: dict) -> dict:
@@ -221,7 +280,7 @@ class ContextReviewEngine:
         for step in range(MAX_MODEL_STEPS):
             tool_request = request if step == 0 else prompt(
                 metadata,
-                source.diff,
+                "",
                 step=step,
                 tool_result=last_result,
                 coverage_pending=pending,
@@ -231,14 +290,23 @@ class ContextReviewEngine:
             )
             tool_request = compact_groq_request(tool_request)
             tool_request.pop("system", None)
+            if step > 0:
+                tool_request["pr_diff"] = GROQ_OMITTED_DIFF_MESSAGE
+            tool_messages = [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": json.dumps(tool_request)},
+            ]
+            require_groq_token_budget(
+                tool_messages,
+                phase="native_tool",
+                reserved_output_tokens=GROQ_TOOL_MAX_TOKENS,
+                tools=GROQ_TOOLS,
+            )
 
             async def request_tool():
                 return await client.chat.completions.create(
                     model=provider.model,
-                    messages=[
-                        {"role": "system", "content": instructions},
-                        {"role": "user", "content": json.dumps(tool_request)},
-                    ],
+                    messages=tool_messages,
                     tools=GROQ_TOOLS,
                     tool_choice="required",
                     reasoning_effort="low",
@@ -272,7 +340,7 @@ class ContextReviewEngine:
 
         final_request = prompt(
             metadata,
-            source.diff,
+            "",
             step=MAX_MODEL_STEPS,
             tool_result=last_result,
             coverage_pending=pending,
@@ -282,26 +350,35 @@ class ContextReviewEngine:
         )
         final_request = compact_groq_request(final_request)
         final_request.pop("system", None)
+        final_request["pr_diff"] = GROQ_OMITTED_DIFF_MESSAGE
         final_request["next_required_action"] = (
             "Return the final security review as JSON matching the required schema."
         )
         schema = strict_json_schema(GroqFinalReply.model_json_schema())
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "aegis_final_review",
+                "strict": True,
+                "schema": schema,
+            },
+        }
+        final_messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(final_request)},
+        ]
+        require_groq_token_budget(
+            final_messages,
+            phase="final_schema",
+            reserved_output_tokens=GROQ_FINAL_MAX_TOKENS,
+            response_format=response_format,
+        )
 
         async def request_final():
             return await client.chat.completions.create(
                 model=provider.model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": json.dumps(final_request)},
-                ],
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "aegis_final_review",
-                        "strict": True,
-                        "schema": schema,
-                    },
-                },
+                messages=final_messages,
+                response_format=response_format,
                 reasoning_effort="low",
                 extra_body={"include_reasoning": False},
                 max_tokens=GROQ_FINAL_MAX_TOKENS,
@@ -314,7 +391,7 @@ class ContextReviewEngine:
             raise AdapterError("invalid_ai_output")
         reply = GroqFinalReply.model_validate_json(response.choices[0].message.content)
         require_file_read(file_read_completed)
-        require_context_for_clean(reply.findings, pending)
+        require_context_for_final(pending)
         findings = await checked_findings(
             metadata,
             reply.findings,
@@ -403,7 +480,7 @@ class ContextReviewEngine:
                     if reply.kind == "final":
                         try:
                             require_file_read(file_read_completed)
-                            require_context_for_clean(reply.findings, pending)
+                            require_context_for_final(pending)
                             findings = await checked_findings(
                                 metadata,
                                 reply.findings,

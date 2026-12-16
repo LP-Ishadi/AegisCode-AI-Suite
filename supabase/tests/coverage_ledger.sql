@@ -81,6 +81,17 @@ begin
     then raise exception 'Failed scan appeared clean'; end if;
   insert into public.manual_reviews(id,organization_id,scan_id,prompt,created_by)
     values (review_id,org_id,v_scan_id,'{}'::jsonb,user_id);
+  begin
+    perform public.advance_manual_review_v2(review_id,0,'final',
+      '{"kind":"final","findings":[{"rule_id":"test.partial"}]}'::jsonb,
+      '{}'::jsonb,'{"status":"completed"}'::jsonb,
+      '[{"rule_id":"test.partial"}]'::jsonb,
+      jsonb_build_object('mode','manual','status','partial',
+      'commit_sha',sha,'summary','{}'::jsonb,'files','[]'::jsonb));
+    raise exception 'Partial manual final with findings accepted';
+  exception when raise_exception then
+    if sqlerrm <> 'Invalid manual coverage' then raise; end if;
+  end;
   if not public.advance_manual_review_v2(review_id,0,'final',
       '{"kind":"final","findings":[]}'::jsonb,'{}'::jsonb,
       '{"status":"completed"}'::jsonb,'[]'::jsonb,

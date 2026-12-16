@@ -88,9 +88,10 @@ def safe_path(value: str) -> bool:
     )
 
 
-def require_context_for_clean(findings: list[Finding], pending: list[str]) -> None:
-    if not findings and pending:
-        raise ValueError("Read the pending changed files before an empty final review")
+def require_context_for_final(pending: list[str]) -> None:
+    """Reject every final response until all pending changed files were supplied."""
+    if pending:
+        raise ValueError("Read all pending changed files before a final review")
 
 
 def require_file_read(completed: bool) -> None:
@@ -176,8 +177,8 @@ def prompt(
             "A partial chunk does not complete coverage of a changed file. "
             "Use scanner findings as leads; trace relevant changed code through callers, "
             "permission checks, dependencies, and configuration before concluding. "
-            "An empty final answer is not accepted while changed files remain in "
-            "coverage_pending. "
+            "No final answer is accepted while changed files remain in "
+            "coverage_pending. Read every pending file completely first. "
             "Never repeat credentials or secret values. Output one JSON object only."
         ),
         "review": {
