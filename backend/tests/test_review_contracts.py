@@ -117,10 +117,11 @@ def test_worker_uses_versioned_rpc_and_persists_review_mode():
     client.rpc.return_value.execute.return_value.data = True
     with patch("app.workers.scan_worker.get_service_client", return_value=client):
         assert ScanQueue().finish("job", "lease", commit_sha="a" * 40, result=result)
-    name, payload = client.rpc.call_args.args
+    name, payload = client.rpc.call_args_list[0].args
     assert name == "finish_scan_job_v3"
     assert payload["p_review_mode"] == "automated"
     assert payload["p_findings"][0]["origin"] == "ai"
+    assert client.rpc.call_args_list[-1].args[0] == "clear_scanner_stage_checkpoint"
 
 
 def test_worker_persists_failure_coverage_when_result_is_incomplete():

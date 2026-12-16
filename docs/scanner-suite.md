@@ -43,6 +43,13 @@ begin with `semgrep.`, `trivy.`, or `trufflehog.`. A Trivy dependency finding us
 line 1 as a file-level location because a precise lockfile line is not supplied.
 When an OpenAI key and explicit AI opt-in are present, the existing diff review
 runs after the scanners; an AI failure fails the scan rather than marking it clean.
+The worker persists a bounded, service-only checkpoint after all mandatory scanners
+and optional graph ranking finish. On a retryable AI or provider failure, the next
+valid job lease restores the normalized scanner result and resumes after the scanner
+stage. The checkpoint contains no raw repository files, expires after 24 hours, and
+is deleted after successful scan completion. Apply
+`202612160002_scanner_stage_checkpoints.sql` before deploying the checkpoint-aware
+worker; otherwise the worker cannot load or save its required resume state.
 Manual AI review remains available after a completed or failed worker scan.
 
 ## Run

@@ -8,7 +8,7 @@ import pytest
 from openai import APIConnectionError, APIStatusError
 from pydantic import SecretStr
 
-from app.models.dispatch import ScanMetadata, ScanResult, SourceBundle
+from app.models.dispatch import ScanMetadata, ScannerStageCheckpoint, ScanResult, SourceBundle
 from app.models.schemas import CoverageStatus, Finding, ReviewCoverage, ReviewMode
 from app.services.adapter_errors import AdapterError
 from app.services.ai_providers import selected_provider
@@ -701,3 +701,59 @@ def test_pipeline_passes_scanner_findings_to_automated_review():
     assert result.coverage[0].reason == "finding_limit"
     assert result.coverage[0].scanner_stages["findings_output"] == "truncated"
     assert result.engine_version == "scanner-suite-test+openai-context/test-model"
+
+
+def test_pipeline_resumes_ai_from_scanner_checkpoint_without_rerunning_scanners():
+    meta = metadata()
+    finding = Finding(
+        rule_id="semgrep.auth-check",
+        file_path="app/auth.py",
+        line=3,
+        severity="high",
+        message="Missing authorization check",
+    )
+    checkpoint = ScannerStageCheckpoint(
+        commit_sha=meta.commit_sha,
+        scanner_result=ScanResult(
+            findings=[finding],
+            findings_omitted=2,
+            engine_version="scanner-suite-test",
+        ),
+        snapshot_paths=["app/auth.py"],
+        graph_result=None,
+    )
+    snapshot = SimpleNamespace(fetch_into=AsyncMock())
+    scanners = SimpleNamespace(scan=AsyncMock())
+    source = SourceBundle.model_construct(
+        commit_sha=meta.commit_sha, diff="[]", local_findings=[]
+    )
+    source_provider = SimpleNamespace(fetch=AsyncMock(return_value=source))
+    engine = SimpleNamespace(analyze=AsyncMock(return_value=ScanResult(
+        findings=[],
+        engine_version="groq-context/test-model",
+        review_mode=ReviewMode.automated,
+        coverage=[ReviewCoverage(
+            mode=ReviewMode.automated,
+            status=CoverageStatus.complete,
+            commit_sha=meta.commit_sha,
+        )],
+    )))
+    config = settings()
+    config.scanner_service_url = None
+    pipeline = ScannerPipeline(
+        snapshot=snapshot,
+        scanners=scanners,
+        source=source_provider,
+        engine=engine,
+        authorize=lambda _: {"ai_scan_enabled": True},
+    )
+
+    with patch("app.services.scan_pipeline.get_settings", return_value=config):
+        result = asyncio.run(pipeline.run(meta, scanner_checkpoint=checkpoint))
+
+    snapshot.fetch_into.assert_not_awaited()
+    scanners.scan.assert_not_awaited()
+    engine.analyze.assert_awaited_once_with(meta, source, [finding], graph_result=None)
+    assert result.review_mode is ReviewMode.automated
+    assert result.findings_omitted == 2
+    assert result.coverage[0].reported_findings == 1

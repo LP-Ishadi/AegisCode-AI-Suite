@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from app.models.dispatch import ScanMetadata, ScanResult
 from app.models.schemas import Finding, Severity
@@ -306,6 +306,30 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result.coverage[0].reported_findings, 1)
         self.assertEqual(result.coverage[0].omitted_findings, 12)
         self.assertEqual(result.coverage[0].reason, "finding_limit")
+
+    def test_scanner_pipeline_persists_checkpoint_before_completion(self):
+        metadata = ScanMetadata.model_construct(commit_sha="a" * 40)
+        checkpoint_writer = AsyncMock()
+        snapshot = SimpleNamespace(fetch_into=AsyncMock(side_effect=lambda _, root:
+            Snapshot(root, frozenset({"app.py"}), metadata.commit_sha)))
+        scanners = SimpleNamespace(scan=AsyncMock(return_value=ScanResult(
+            findings=[], engine_version="scanner-suite-test"
+        )))
+        pipeline = ScannerPipeline(snapshot=snapshot, scanners=scanners, graph=None)
+        with patch(
+            "app.services.scan_pipeline.get_settings",
+            return_value=SimpleNamespace(
+                ai_scanning_enabled=False, openai_api_key=None, scanner_service_url=None
+            ),
+        ):
+            asyncio.run(pipeline.run(metadata, checkpoint_writer=checkpoint_writer))
+
+        checkpoint_writer.assert_awaited_once()
+        checkpoint = checkpoint_writer.await_args.args[0]
+        self.assertEqual(checkpoint.version, "scanner-v1")
+        self.assertEqual(checkpoint.commit_sha, metadata.commit_sha)
+        self.assertEqual(checkpoint.snapshot_paths, ["app.py"])
+        self.assertEqual(checkpoint.scanner_result.engine_version, "scanner-suite-test")
 
 
 if __name__ == "__main__":

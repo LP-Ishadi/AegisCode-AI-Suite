@@ -10,9 +10,21 @@ from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.main import create_app
-from app.models.dispatch import PRDispatchEvent, ScanMetadata, ScanResult, SourceBundle
+from app.models.dispatch import (
+    PRDispatchEvent,
+    ScanMetadata,
+    ScannerStageCheckpoint,
+    ScanResult,
+    SourceBundle,
+)
+from app.models.schemas import CoverageStatus, ReviewCoverage, ReviewMode
 from app.services.dispatch_service import DispatchUnavailable, RepositoryNotConnected
-from app.services.scan_pipeline import AIScanEngine, GitHubSourceProvider, ScanPipeline
+from app.services.scan_pipeline import (
+    AIScanEngine,
+    GitHubSourceProvider,
+    ScannerPipeline,
+    ScanPipeline,
+)
 from app.workers.scan_worker import process_one
 from scripts.send_test_webhook import build_request
 
@@ -172,6 +184,40 @@ def test_worker_rejects_clean_result_without_coverage():
     )))
     asyncio.run(process_one(jobs, pipeline))
     assert jobs.finish.call_args.kwargs["error"] == "source_incomplete"
+
+
+def test_worker_loads_checkpoint_for_scanner_pipeline_resume():
+    jobs = queue()
+    jobs.load_scanner_checkpoint = Mock()
+    jobs.save_scanner_checkpoint = Mock()
+    checkpoint = ScannerStageCheckpoint(
+        commit_sha="a" * 40,
+        scanner_result=ScanResult(findings=[], engine_version="scanner-test"),
+        snapshot_paths=["app.py"],
+    )
+    jobs.load_scanner_checkpoint.return_value = checkpoint
+    result = ScanResult(
+        findings=[],
+        engine_version="scanner-test",
+        coverage=[ReviewCoverage(
+            mode=ReviewMode.scanner_only,
+            status=CoverageStatus.complete,
+            commit_sha="a" * 40,
+        )],
+    )
+    pipeline = ScannerPipeline.__new__(ScannerPipeline)
+    pipeline.run = AsyncMock(return_value=result)
+
+    assert asyncio.run(process_one(jobs, pipeline))
+
+    raw = jobs.claim.return_value
+    jobs.load_scanner_checkpoint.assert_called_once_with(
+        raw["id"], raw["lease_token"], "a" * 40
+    )
+    assert pipeline.run.await_args.kwargs["scanner_checkpoint"] == checkpoint
+    assert callable(pipeline.run.await_args.kwargs["checkpoint_writer"])
+    jobs.save_scanner_checkpoint.assert_not_called()
+    assert jobs.finish.call_args.kwargs["error"] is None
 
 
 def test_idle_worker_does_not_run_engine():
