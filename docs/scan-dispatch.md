@@ -80,9 +80,13 @@ resumes at AI authorization/source acquisition instead of rerunning Semgrep, Tri
 and TruffleHog. Checkpoints are keyed to the job and commit, expire after 24 hours,
 and are removed after successful completion. Stale lease tokens cannot read or write
 them. A crash before checkpoint persistence can still repeat scanner work; provider
-calls are not checkpointed yet. Transient network/timeout errors retry with backoff up
-to three claims; exhausted leases/jobs become failed when the poller next sees them.
-Database failure while saving completion leaves the lease to expire and recover.
+calls are not checkpointed yet. GitHub uses one keep-alive client per adapter, a
+slow-link-friendly three-blob download fan-out, and at most three request attempts with
+backoff. The queue reuses one session-free service client and retries transport failures
+only for replay-safe operations (or connection failures known to occur before sending).
+Transient errors can then retry with backoff across up to three job claims; exhausted
+jobs become failed when the poller next sees them. An ambiguous database failure while
+claiming or saving completion is not blindly replayed; the lease expires and recovers.
 
 Only the latest scan may change the displayed PR status. Previously unseen older events
 can be scanned for history without replacing the latest state. Prior findings are marked

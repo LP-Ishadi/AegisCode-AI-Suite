@@ -3,6 +3,8 @@
 import asyncio
 import base64
 import json
+import logging
+import random
 import re
 import time
 from pathlib import PurePosixPath
@@ -16,6 +18,11 @@ from app.models.dispatch import RepositoryRef, ScanMetadata, SourceBundle
 from app.models.schemas import Finding, Severity
 from app.services.adapter_errors import AdapterError
 from app.services.redaction import contains_secret, redact
+
+GITHUB_REQUEST_ATTEMPTS = 3
+GITHUB_MAX_RETRY_AFTER = 30.0
+GITHUB_RETRY_BASE_SECONDS = 0.5
+logger = logging.getLogger(__name__)
 
 
 class SourceUnavailable(AdapterError):
@@ -46,9 +53,58 @@ def authorize_source(metadata: ScanMetadata) -> None:
 
 
 class GitHubAPI:
-    def __init__(self, settings: Settings, transport=None):
+    def __init__(
+        self,
+        settings: Settings,
+        transport=None,
+        *,
+        sleep=asyncio.sleep,
+        jitter=None,
+    ):
         self.settings = settings
         self.transport = transport
+        self.sleep = sleep
+        self.jitter = jitter or (lambda: random.uniform(0, 0.25))
+        self._client: httpx.AsyncClient | None = None
+
+    def client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                base_url="https://api.github.com",
+                transport=self.transport,
+                follow_redirects=False,
+                timeout=httpx.Timeout(connect=15.0, read=45.0, write=30.0, pool=15.0),
+                limits=httpx.Limits(
+                    max_connections=6,
+                    max_keepalive_connections=4,
+                    keepalive_expiry=30.0,
+                ),
+                trust_env=False,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    @staticmethod
+    def retry_after(response: httpx.Response) -> float | None:
+        value = response.headers.get("retry-after")
+        if value is None:
+            return None
+        try:
+            seconds = float(value)
+        except ValueError:
+            return None
+        return seconds if 0 <= seconds <= GITHUB_MAX_RETRY_AFTER else None
+
+    def retry_delay(self, attempt: int, response: httpx.Response | None = None) -> float:
+        if response is not None:
+            retry_after = self.retry_after(response)
+            if retry_after is not None:
+                return retry_after
+        return GITHUB_RETRY_BASE_SECONDS * (2**attempt) + self.jitter()
 
     def app_token(self) -> str:
         key = self.settings.github_app_private_key_b64
@@ -68,49 +124,61 @@ class GitHubAPI:
     async def request(self, method: str, path: str, token: str, body=None) -> dict:
         if not path.startswith("/") or path.startswith("//") or ".." in path.split("/"):
             raise AdapterError("invalid_input")
-        async with httpx.AsyncClient(
-            base_url="https://api.github.com",
-            transport=self.transport,
-            follow_redirects=False,
-            timeout=15,
-            trust_env=False,
-        ) as client:
-            async with client.stream(
-                method,
-                path,
-                json=body,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                },
-            ) as response:
-                if (
-                    response.status_code >= 500
-                    or response.status_code == 429
-                    or (
-                        response.status_code == 403
-                        and (
-                            response.headers.get("X-RateLimit-Remaining") == "0"
-                            or response.headers.get("Retry-After") is not None
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        for attempt in range(GITHUB_REQUEST_ATTEMPTS):
+            response = None
+            try:
+                async with self.client().stream(
+                    method, path, json=body, headers=headers
+                ) as response:
+                    retryable_status = (
+                        response.status_code >= 500
+                        or response.status_code == 429
+                        or (
+                            response.status_code == 403
+                            and (
+                                response.headers.get("X-RateLimit-Remaining") == "0"
+                                or response.headers.get("Retry-After") is not None
+                            )
                         )
                     )
-                ):
-                    raise AdapterError("upstream_unavailable", retryable=True)
-                if response.status_code >= 300:
-                    raise AdapterError("github_access_denied")
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    if len(data) + len(chunk) > 2_000_000:
-                        raise AdapterError("source_incomplete")
-                    data.extend(chunk)
-                try:
-                    result = json.loads(data)
-                except ValueError:
-                    raise AdapterError("source_incomplete") from None
-                if not isinstance(result, dict):
-                    raise AdapterError("source_incomplete")
-                return result
+                    if not retryable_status:
+                        if response.status_code >= 300:
+                            raise AdapterError("github_access_denied")
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            if len(data) + len(chunk) > 2_000_000:
+                                raise AdapterError("source_incomplete")
+                            data.extend(chunk)
+                        try:
+                            result = json.loads(data)
+                        except ValueError:
+                            raise AdapterError("source_incomplete") from None
+                        if not isinstance(result, dict):
+                            raise AdapterError("source_incomplete")
+                        return result
+                reason = f"status_{response.status_code}"
+            except httpx.TransportError as exc:
+                reason = type(exc).__name__
+            if attempt + 1 >= GITHUB_REQUEST_ATTEMPTS:
+                logger.warning(
+                    "GitHub request retries exhausted method=%s reason=%s", method, reason
+                )
+                raise AdapterError("upstream_unavailable", retryable=True)
+            delay = self.retry_delay(attempt, response)
+            logger.info(
+                "GitHub request retrying method=%s attempt=%s reason=%s delay=%.2f",
+                method,
+                attempt + 2,
+                reason,
+                delay,
+            )
+            await self.sleep(delay)
+        raise AdapterError("upstream_unavailable", retryable=True)
 
     async def installation_token(self, metadata: ScanMetadata) -> str:
         # App JWT verifies that this installation belongs to this app and repo.
