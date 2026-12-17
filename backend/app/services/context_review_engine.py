@@ -50,6 +50,7 @@ GROQ_DIFF_BATCH_TOKEN_BUDGET = 3_000
 GROQ_MAX_DIFF_BATCHES = 4
 GROQ_TPM_BUDGET = 8_000
 GROQ_TPM_WINDOW_SECONDS = 60.0
+GROQ_REVIEW_MAX_TPM_WAIT_SECONDS = 90.0
 GROQ_TOKEN_ENCODING = "o200k_harmony"
 GROQ_MESSAGE_OVERHEAD_TOKENS = 32
 GROQ_OMITTED_DIFF_MESSAGE = (
@@ -118,7 +119,7 @@ class GroqFinalReply(StrictModel):
 
 
 class RollingTokenBudget:
-    """Conservative sliding-window admission for one sequential provider worker."""
+    """Continuously refilling token bucket synchronized with Groq headers."""
 
     def __init__(
         self,
@@ -128,44 +129,96 @@ class RollingTokenBudget:
         clock=time.monotonic,
         sleeper=asyncio.sleep,
     ):
+        self.configured_limit = limit
         self.limit = limit
         self.window_seconds = window_seconds
         self.clock = clock
         self.sleeper = sleeper
-        self.reservations: list[dict[str, float | int]] = []
+        self.available = float(limit)
+        self.refill_per_second = limit / window_seconds
+        self.updated_at = clock()
 
-    def _prune(self, now: float) -> None:
-        cutoff = now - self.window_seconds
-        self.reservations = [
-            item for item in self.reservations if float(item["created_at"]) > cutoff
-        ]
+    def _refill(self, now: float | None = None) -> None:
+        current = self.clock() if now is None else now
+        elapsed = max(0.0, current - self.updated_at)
+        self.available = min(
+            float(self.limit), self.available + elapsed * self.refill_per_second
+        )
+        self.updated_at = current
 
-    async def reserve(self, tokens: int) -> dict[str, float | int]:
+    async def reserve(
+        self, tokens: int, *, wait_budget: dict[str, float] | None = None
+    ) -> dict[str, float | int | bool]:
         if tokens <= 0 or tokens > self.limit:
             raise AdapterError("source_incomplete")
         while True:
             now = self.clock()
-            self._prune(now)
-            used = sum(int(item["tokens"]) for item in self.reservations)
-            if used + tokens <= self.limit:
-                reservation: dict[str, float | int] = {
+            self._refill(now)
+            if self.available >= tokens:
+                self.available -= tokens
+                return {
                     "created_at": now,
                     "tokens": tokens,
+                    "active": True,
                 }
-                self.reservations.append(reservation)
-                return reservation
-            delay = max(
-                0.001,
-                float(self.reservations[0]["created_at"]) + self.window_seconds - now,
-            )
-            logger.info("Groq local TPM window waiting seconds=%.3f", delay)
+            delay = max(0.001, (tokens - self.available) / self.refill_per_second)
+            if wait_budget is not None:
+                remaining = wait_budget.get("remaining", 0.0)
+                if delay > remaining:
+                    logger.warning(
+                        "Groq local TPM wait budget exhausted required=%.3f remaining=%.3f",
+                        delay,
+                        remaining,
+                    )
+                    raise AdapterError("upstream_unavailable", retryable=True)
+                wait_budget["remaining"] = remaining - delay
+            logger.info("Groq local token bucket waiting seconds=%.3f", delay)
             await self.sleeper(delay)
 
-    def reconcile(self, reservation: dict[str, float | int], actual_tokens: int) -> None:
+    def reconcile(
+        self, reservation: dict[str, float | int | bool], actual_tokens: int
+    ) -> None:
         """Refund unused output capacity after Groq reports actual token usage."""
-        if reservation not in self.reservations or actual_tokens <= 0:
+        if reservation.get("active") is not True or actual_tokens <= 0:
             return
-        reservation["tokens"] = min(int(reservation["tokens"]), actual_tokens)
+        self._refill()
+        reserved = int(reservation["tokens"])
+        self.available = min(
+            float(self.limit), self.available + max(0, reserved - actual_tokens)
+        )
+        reservation["active"] = False
+
+    @staticmethod
+    def reset_seconds(value: str | None) -> float | None:
+        if not value:
+            return None
+        matches = re.findall(r"([0-9]+(?:\.[0-9]+)?)(ms|s|m)", value.strip().lower())
+        if not matches:
+            return None
+        multipliers = {"ms": 0.001, "s": 1.0, "m": 60.0}
+        return sum(float(amount) * multipliers[unit] for amount, unit in matches)
+
+    def update_from_headers(self, headers) -> None:
+        """Use server remaining/reset values without exceeding the local safe ceiling."""
+        if headers is None:
+            return
+        try:
+            server_limit = int(headers.get("x-ratelimit-limit-tokens", ""))
+            server_remaining = int(headers.get("x-ratelimit-remaining-tokens", ""))
+        except (TypeError, ValueError):
+            return
+        if server_limit <= 0 or server_remaining < 0:
+            return
+        self.limit = min(self.configured_limit, server_limit)
+        self.available = min(float(self.limit), float(server_remaining))
+        reset = self.reset_seconds(headers.get("x-ratelimit-reset-tokens"))
+        missing = max(0.0, self.limit - self.available)
+        self.refill_per_second = (
+            missing / reset
+            if reset and reset > 0 and missing > 0
+            else self.limit / self.window_seconds
+        )
+        self.updated_at = self.clock()
 
 
 def strict_json_schema(value):
@@ -376,6 +429,18 @@ def retry_after_seconds(exc: APIStatusError) -> float | None:
     return seconds if 0 <= seconds <= GROQ_MAX_RATE_WAIT else None
 
 
+def safe_provider_error_fields(exc: APIStatusError) -> tuple[str, str]:
+    """Return only bounded provider taxonomy fields; never log messages or payloads."""
+    body = exc.body if isinstance(exc.body, dict) else {}
+    error = body.get("error") if isinstance(body.get("error"), dict) else {}
+
+    def safe(value) -> str:
+        text = str(value or "unknown")
+        return text if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", text) else "unknown"
+
+    return safe(error.get("type")), safe(error.get("code"))
+
+
 async def groq_call(call, phase: str):
     for attempt in range(GROQ_NETWORK_ATTEMPTS):
         try:
@@ -395,8 +460,13 @@ async def groq_call(call, phase: str):
         except APIStatusError as exc:
             retryable = exc.status_code == 429 or exc.status_code >= 500
             if not retryable or attempt + 1 >= GROQ_NETWORK_ATTEMPTS:
+                error_type, error_code = safe_provider_error_fields(exc)
                 logger.warning(
-                    "Groq request rejected phase=%s status=%s", phase, exc.status_code
+                    "Groq request rejected phase=%s status=%s type=%s code=%s",
+                    phase,
+                    exc.status_code,
+                    error_type,
+                    error_code,
                 )
                 raise
             delay = retry_after_seconds(exc)
@@ -424,8 +494,15 @@ class ContextReviewEngine:
         self.settings = settings or get_settings()
         self.client_factory = client_factory
         # ScannerPipeline keeps one engine for its sequential worker loop, so
-        # this rolling window also covers consecutive scans in that process.
+        # This shared token bucket also covers consecutive scans in that process.
         self.groq_token_budget = groq_token_budget or RollingTokenBudget()
+
+    async def _groq_completion(self, client, **kwargs):
+        """Return parsed completion plus headers when using the real OpenAI client."""
+        if isinstance(client, AsyncOpenAI):
+            raw = await client.chat.completions.with_raw_response.create(**kwargs)
+            return raw.parse(), raw.headers
+        return await client.chat.completions.create(**kwargs), None
 
     async def _groq_limited_call(
         self,
@@ -434,12 +511,18 @@ class ContextReviewEngine:
         phase: str,
         input_tokens: int,
         reserved_output_tokens: int,
+        wait_budget: dict[str, float],
     ):
         async def admitted_call():
             reservation = await self.groq_token_budget.reserve(
-                input_tokens + reserved_output_tokens
+                input_tokens + reserved_output_tokens,
+                wait_budget=wait_budget,
             )
-            response = await call()
+            try:
+                response, headers = await call()
+            except APIStatusError as exc:
+                self.groq_token_budget.update_from_headers(exc.response.headers)
+                raise
             usage = getattr(response, "usage", None)
             prompt_tokens = getattr(usage, "prompt_tokens", None)
             completion_tokens = getattr(usage, "completion_tokens", None)
@@ -447,6 +530,7 @@ class ContextReviewEngine:
                 self.groq_token_budget.reconcile(
                     reservation, prompt_tokens + completion_tokens
                 )
+            self.groq_token_budget.update_from_headers(headers)
             return response
 
         return await groq_call(admitted_call, phase)
@@ -477,6 +561,7 @@ class ContextReviewEngine:
         file_read_completed = False
         batch_candidates: list[AIProposal] = []
         batch_index = 0
+        wait_budget = {"remaining": GROQ_REVIEW_MAX_TPM_WAIT_SECONDS}
 
         for step in range(MAX_GROQ_MODEL_STEPS):
             tool_request = request if step == 0 else prompt(
@@ -515,7 +600,8 @@ class ContextReviewEngine:
             )
 
             async def request_tool():
-                return await client.chat.completions.create(
+                return await self._groq_completion(
+                    client,
                     model=provider.model,
                     messages=tool_messages,
                     tools=GROQ_TOOLS,
@@ -530,6 +616,7 @@ class ContextReviewEngine:
                 phase="native_tool",
                 input_tokens=input_tokens,
                 reserved_output_tokens=GROQ_TOOL_MAX_TOKENS,
+                wait_budget=wait_budget,
             )
             if len(response.choices) != 1:
                 raise AdapterError("invalid_ai_output")
@@ -613,7 +700,8 @@ class ContextReviewEngine:
         )
 
         async def request_final():
-            return await client.chat.completions.create(
+            return await self._groq_completion(
+                client,
                 model=provider.model,
                 messages=final_messages,
                 response_format=response_format,
@@ -622,12 +710,56 @@ class ContextReviewEngine:
                 max_tokens=GROQ_FINAL_MAX_TOKENS,
             )
 
-        response = await self._groq_limited_call(
-            request_final,
-            phase="final_schema",
-            input_tokens=input_tokens,
-            reserved_output_tokens=GROQ_FINAL_MAX_TOKENS,
-        )
+        try:
+            response = await self._groq_limited_call(
+                request_final,
+                phase="final_schema",
+                input_tokens=input_tokens,
+                reserved_output_tokens=GROQ_FINAL_MAX_TOKENS,
+                wait_budget=wait_budget,
+            )
+        except APIStatusError as exc:
+            if exc.status_code != 400:
+                raise
+            error_type, error_code = safe_provider_error_fields(exc)
+            logger.warning(
+                "Groq strict final rejected; trying validated JSON fallback "
+                "type=%s code=%s",
+                error_type,
+                error_code,
+            )
+            fallback_request = deepcopy(final_request)
+            fallback_request["output_schema"] = schema
+            fallback_messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": json.dumps(fallback_request)},
+            ]
+            fallback_format = {"type": "json_object"}
+            fallback_input_tokens = require_groq_token_budget(
+                fallback_messages,
+                phase="final_json_fallback",
+                reserved_output_tokens=GROQ_FINAL_MAX_TOKENS,
+                response_format=fallback_format,
+            )
+
+            async def request_fallback():
+                return await self._groq_completion(
+                    client,
+                    model=provider.model,
+                    messages=fallback_messages,
+                    response_format=fallback_format,
+                    reasoning_effort="low",
+                    extra_body={"include_reasoning": False},
+                    max_tokens=GROQ_FINAL_MAX_TOKENS,
+                )
+
+            response = await self._groq_limited_call(
+                request_fallback,
+                phase="final_json_fallback",
+                input_tokens=fallback_input_tokens,
+                reserved_output_tokens=GROQ_FINAL_MAX_TOKENS,
+                wait_budget=wait_budget,
+            )
         if (len(response.choices) != 1
             or response.choices[0].finish_reason != "stop"
             or not response.choices[0].message.content):
@@ -779,6 +911,8 @@ class ContextReviewEngine:
         except APIConnectionError:
             raise AdapterError("upstream_unavailable", retryable=True) from None
         except APIStatusError as exc:
+            if exc.status_code in {400, 422}:
+                raise AdapterError("invalid_ai_output") from None
             raise AdapterError(
                 "upstream_unavailable"
                 if exc.status_code == 429 or exc.status_code >= 500

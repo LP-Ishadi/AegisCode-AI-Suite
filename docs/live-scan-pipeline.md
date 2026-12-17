@@ -97,11 +97,13 @@ fails closed as `source_incomplete`.
 
 Before every Groq attempt, the worker counts serialized messages plus tool or
 response schemas with the GPT-OSS tokenizer and reserves the requested output
-tokens. It also admits the request through a rolling 8,000-token, 60-second window
-shared by consecutive reviews in that sequential worker. Reported actual usage
-refunds unused reserved output capacity. This is a conservative built-in ceiling;
-account-specific configuration is planned with the other safe limits. The tokenizer
-vocabulary is cached in the worker image, so preflight needs no runtime network access.
+tokens. It also admits the request through a continuously refilling 8,000-token
+bucket shared by consecutive reviews in that sequential worker. Groq response headers
+synchronize the server limit, remaining capacity, and reset duration without allowing
+the bucket to exceed the built-in safe ceiling. Reported actual usage refunds unused
+reserved output capacity. Local token waits are capped at 90 cumulative seconds per
+review so they cannot consume the whole worker deadline. The tokenizer vocabulary is
+cached in the worker image, so preflight needs no runtime network access.
 The separate worker runs Semgrep, Trivy, and
 TruffleHog when started through Docker Compose; see [scanner suite](scanner-suite.md).
 
@@ -191,11 +193,14 @@ for a running/completed scan or an older revision. Never manually reset a runnin
 - `ai_not_authorized`: global AI setting or per-repository opt-in disabled.
 - `github_configuration` / `github_access_denied`: invalid key, permissions, inaccessible
   commit/repo, or installation removed; verify GitHub App setup.
-- `ai_configuration`: missing selected-provider key/model or unsupported model/request.
+- `ai_configuration`: missing selected-provider key/model or authentication failure.
 - `source_incomplete`: comparison, Groq request preflight, hunk size, or batch count
   exceeds bounds; commits are paginated; or a patch is binary, missing, truncated or
   unsupported. No partial review is reported as clean.
-- `invalid_ai_output`: refusal, incomplete response or findings outside supplied paths/lines.
+- `invalid_ai_output`: refusal, invalid provider request/output, incomplete response, or
+  findings outside supplied paths/lines. If Groq rejects the strict final schema with
+  HTTP 400, the worker makes one JSON-object fallback request and validates the result
+  against the same local schema; it does not retry malformed output indefinitely.
 - `upstream_unavailable` / `timeout`: retryable network/provider error. GitHub and Groq
   requests make at most three bounded attempts before the durable job-level retry.
 
@@ -214,7 +219,7 @@ This is bounded **changed-code and related-context review**, not full-repository
 the pinned head SHA through the base repository; inaccessible SHAs fail explicitly.
 The worker never follows webhook clone/patch URLs, HTTP redirects, or runs repository
 code. Model findings require human review. A crash may repeat a provider call because
-queue delivery is at least once. The local TPM window reduces bursts but cannot
+queue delivery is at least once. The local token bucket reduces bursts but cannot
 coordinate multiple worker processes or replace the exact Groq organization limits.
 
 References: [GitHub App installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app),

@@ -263,6 +263,52 @@ def test_groq_carries_bounded_batch_candidates_to_final_request():
     tools.execute.assert_awaited_once()
 
 
+def test_groq_final_400_uses_once_only_validated_json_fallback():
+    meta, source, tools, request = review_fixture()
+    config = settings()
+    config.ai_provider = "groq"
+    config.groq_api_key = SecretStr("fake-groq-key")
+    client = fake_groq_client()
+    tool_response, final_response = list(client.chat.completions.create.side_effect)
+    bad_request = httpx.Response(
+        400,
+        request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+    )
+    client.chat.completions.create.side_effect = [
+        tool_response,
+        APIStatusError(
+            "mock final rejection",
+            response=bad_request,
+            body={"error": {"type": "invalid_request_error", "code": "json_validate_failed"}},
+        ),
+        final_response,
+    ]
+
+    with (
+        patch("app.services.context_review_engine.RepositoryTools", return_value=tools),
+        patch(
+            "app.services.context_review_engine.prepared_prompt",
+            new=AsyncMock(return_value=request),
+        ),
+        patch(
+            "app.services.context_review_engine.checked_findings",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        result = asyncio.run(ContextReviewEngine(
+            config,
+            client_factory=lambda **_: client,
+            groq_token_budget=RollingTokenBudget(limit=100_000),
+        ).analyze(meta, source, []))
+
+    assert result.review_mode is ReviewMode.automated
+    calls = client.chat.completions.create.await_args_list
+    assert calls[1].kwargs["response_format"]["type"] == "json_schema"
+    assert calls[2].kwargs["response_format"] == {"type": "json_object"}
+    fallback_body = json.loads(calls[2].kwargs["messages"][1]["content"])
+    assert "output_schema" in fallback_body
+
+
 def test_groq_token_preflight_rejects_oversized_request_before_provider_call():
     messages = [{
         "role": "user",
@@ -345,8 +391,36 @@ def test_rolling_tpm_budget_waits_and_refunds_reserved_output():
     asyncio.run(budget.reserve(6))
     asyncio.run(budget.reserve(1))
 
-    assert delays == [60.0]
-    assert sum(int(item["tokens"]) for item in budget.reservations) == 1
+    assert delays == pytest.approx([6.0])
+    assert budget.available == pytest.approx(0.0)
+
+
+def test_rolling_tpm_budget_uses_server_remaining_and_reset_headers():
+    now = [10.0]
+    budget = RollingTokenBudget(limit=8_000, clock=lambda: now[0])
+
+    budget.update_from_headers({
+        "x-ratelimit-limit-tokens": "8000",
+        "x-ratelimit-remaining-tokens": "7924",
+        "x-ratelimit-reset-tokens": "570ms",
+    })
+
+    assert budget.available == 7924
+    assert budget.refill_per_second == pytest.approx(76 / 0.57)
+    now[0] += 0.57
+    budget._refill()
+    assert budget.available == pytest.approx(8000)
+
+
+def test_rolling_tpm_budget_fails_before_exhausting_review_wait_budget():
+    budget = RollingTokenBudget(limit=100, window_seconds=60)
+    asyncio.run(budget.reserve(100))
+
+    with pytest.raises(AdapterError) as error:
+        asyncio.run(budget.reserve(100, wait_budget={"remaining": 30.0}))
+
+    assert error.value.code == "upstream_unavailable"
+    assert error.value.retryable is True
 
 
 def test_groq_compaction_marks_removed_changed_context_pending():
@@ -638,6 +712,7 @@ def test_chat_provider_rejects_malformed_or_early_final(response):
 
 
 @pytest.mark.parametrize("status,code,retry", [
+    (400, "invalid_ai_output", False),
     (429, "upstream_unavailable", True),
     (503, "upstream_unavailable", True),
     (401, "ai_configuration", False),
