@@ -265,6 +265,11 @@ backend and worker.
    8,000-token, 60-second worker window controls TPM bursts and reconciles reserved
    output against reported actual usage. AI batch checkpoints and cross-process
    quota coordination remain part of later orchestration work.
+   Network reliability now uses reusable GitHub and Supabase clients, at most three
+   GitHub/Groq attempts with exponential backoff, bounded `Retry-After`, longer GitHub
+   read timeouts, and a three-blob snapshot fan-out for slower links. Queue RPC retries
+   distinguish replay-safe reads/upserts from ambiguous job claims. These request-level
+   retries remain bounded by the worker deadline and durable job lease.
 6. **Resumable AI orchestration.** Split long AI review from the scan lease.
    Test crash/retry, stale lease, changed PR commit, duplicate webhook, and
    exhausted budgets. Preserve the original scanner outcome.

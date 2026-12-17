@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -137,3 +138,50 @@ def test_worker_persists_failure_coverage_when_result_is_incomplete():
     assert payload["p_findings"] == []
     assert payload["p_coverage"][0]["status"] == "failed"
     assert payload["p_coverage"][0]["summary"]["reason"] == "source_incomplete"
+
+
+def test_queue_reuses_client_and_retries_pre_send_connection_failure():
+    client = MagicMock()
+    client.rpc.return_value.execute.side_effect = [
+        httpx.ConnectError(
+            "test connection failure",
+            request=httpx.Request("POST", "https://example.supabase.co/rest/v1/rpc"),
+        ),
+        SimpleNamespace(data=None),
+    ]
+    sleep = MagicMock()
+    queue = ScanQueue(client=client, sleep=sleep, jitter=lambda: 0)
+
+    assert queue.claim() is None
+    assert client.rpc.call_count == 2
+    sleep.assert_called_once_with(0.5)
+
+
+def test_queue_does_not_replay_ambiguous_claim_failure():
+    client = MagicMock()
+    client.rpc.return_value.execute.side_effect = httpx.RemoteProtocolError(
+        "test response failure",
+        request=httpx.Request("POST", "https://example.supabase.co/rest/v1/rpc"),
+    )
+    queue = ScanQueue(client=client, sleep=MagicMock(), jitter=lambda: 0)
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        queue.claim()
+    assert client.rpc.call_count == 1
+
+
+def test_queue_retries_replay_safe_checkpoint_read():
+    client = MagicMock()
+    client.rpc.return_value.execute.side_effect = [
+        httpx.RemoteProtocolError(
+            "test response failure",
+            request=httpx.Request("POST", "https://example.supabase.co/rest/v1/rpc"),
+        ),
+        SimpleNamespace(data=None),
+    ]
+    sleep = MagicMock()
+    queue = ScanQueue(client=client, sleep=sleep, jitter=lambda: 0)
+
+    assert queue.load_scanner_checkpoint("job", "lease", "a" * 40) is None
+    assert client.rpc.call_count == 2
+    sleep.assert_called_once_with(0.5)

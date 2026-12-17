@@ -172,10 +172,56 @@ def test_redirects_are_not_followed():
 
 
 def test_rate_limit_is_retryable():
-    api = GitHubAPI(settings(), httpx.MockTransport(lambda _: httpx.Response(429)))
+    handle = Mock(return_value=httpx.Response(429))
+    sleep = AsyncMock()
+    api = GitHubAPI(
+        settings(), httpx.MockTransport(handle), sleep=sleep, jitter=lambda: 0
+    )
     with pytest.raises(AdapterError) as error:
         asyncio.run(api.request("GET", "/repos/owner/repo", "test"))
     assert error.value.retryable
+    assert handle.call_count == 3
+    assert [call.args[0] for call in sleep.await_args_list] == [0.5, 1.0]
+
+
+def test_github_reuses_client_and_retries_slow_transport():
+    calls = 0
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("slow test connection", request=request)
+        return httpx.Response(200, json={"ok": True})
+
+    sleep = AsyncMock()
+    api = GitHubAPI(
+        settings(), httpx.MockTransport(handle), sleep=sleep, jitter=lambda: 0
+    )
+
+    async def exercise():
+        assert await api.request("GET", "/repos/owner/repo", "test") == {"ok": True}
+        client = api.client()
+        assert await api.request("GET", "/repos/owner/other", "test") == {"ok": True}
+        assert api.client() is client
+        await api.aclose()
+
+    asyncio.run(exercise())
+
+    assert calls == 3
+    sleep.assert_awaited_once_with(0.5)
+
+
+def test_github_honors_bounded_retry_after():
+    handle = Mock(side_effect=[
+        httpx.Response(503, headers={"retry-after": "0.25"}),
+        httpx.Response(200, json={"ok": True}),
+    ])
+    sleep = AsyncMock()
+    api = GitHubAPI(settings(), httpx.MockTransport(handle), sleep=sleep)
+
+    assert asyncio.run(api.request("GET", "/repos/owner/repo", "test")) == {"ok": True}
+    sleep.assert_awaited_once_with(0.25)
 
 
 @pytest.mark.parametrize(

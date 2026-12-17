@@ -1,6 +1,7 @@
 """Bounded provider-independent review of immutable PR evidence."""
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -37,6 +38,8 @@ MAX_GROQ_MODEL_STEPS = 8
 MAX_CONVERSATION_CHARS = 180_000
 GROQ_FILE_CHARS = 6_000
 GROQ_MAX_RATE_WAIT = 30.0
+GROQ_NETWORK_ATTEMPTS = 3
+GROQ_RETRY_BASE_SECONDS = 0.5
 GROQ_SCANNER_SAMPLE_LIMIT = 8
 GROQ_SCANNER_MESSAGE_CHARS = 240
 GROQ_LOCAL_FINDING_LIMIT = 8
@@ -374,19 +377,38 @@ def retry_after_seconds(exc: APIStatusError) -> float | None:
 
 
 async def groq_call(call, phase: str):
-    for attempt in range(2):
+    for attempt in range(GROQ_NETWORK_ATTEMPTS):
         try:
             return await call()
         except APIConnectionError:
-            logger.warning("Groq connection failed phase=%s", phase)
-            raise
+            if attempt + 1 >= GROQ_NETWORK_ATTEMPTS:
+                logger.warning("Groq connection retries exhausted phase=%s", phase)
+                raise
+            delay = GROQ_RETRY_BASE_SECONDS * (2**attempt)
+            logger.info(
+                "Groq connection retrying phase=%s attempt=%s delay=%.2f",
+                phase,
+                attempt + 2,
+                delay,
+            )
+            await asyncio.sleep(delay)
         except APIStatusError as exc:
-            delay = retry_after_seconds(exc) if exc.status_code == 429 else None
-            if attempt or delay is None:
+            retryable = exc.status_code == 429 or exc.status_code >= 500
+            if not retryable or attempt + 1 >= GROQ_NETWORK_ATTEMPTS:
                 logger.warning(
                     "Groq request rejected phase=%s status=%s", phase, exc.status_code
                 )
                 raise
+            delay = retry_after_seconds(exc)
+            if delay is None:
+                delay = GROQ_RETRY_BASE_SECONDS * (2**attempt)
+            logger.info(
+                "Groq request retrying phase=%s attempt=%s status=%s delay=%.2f",
+                phase,
+                attempt + 2,
+                exc.status_code,
+                delay,
+            )
             await asyncio.sleep(delay)
     raise AdapterError("upstream_unavailable", retryable=True)
 
@@ -765,4 +787,10 @@ class ContextReviewEngine:
             ) from None
         except (ValidationError, ValueError, TypeError, AttributeError, IndexError, KeyError):
             raise AdapterError("invalid_ai_output") from None
+        finally:
+            close = getattr(tools, "aclose", None)
+            if close is not None:
+                closing = close()
+                if inspect.isawaitable(closing):
+                    await closing
         raise AdapterError("invalid_ai_output")

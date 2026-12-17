@@ -15,39 +15,46 @@ async def connect(organization_id: UUID, repository: str, enable_ai: bool) -> di
     # No user-supplied tenant information from a webhook is trusted here.
     RepositoryRef(id=1, full_name=repository)
     api = GitHubAPI(get_settings())
-    installation = await api.request("GET", f"/repos/{repository}/installation", api.app_token())
-    installation_id = installation.get("id")
-    if not isinstance(installation_id, int) or installation_id <= 0:
-        raise AdapterError("github_access_denied")
-    token_data = await api.request(
-        "POST",
-        f"/app/installations/{installation_id}/access_tokens",
-        api.app_token(),
-        {
-            "repositories": [repository.split("/")[1]],
-            "permissions": {"contents": "read", "pull_requests": "read"},
-        },
-    )
-    token = token_data.get("token")
-    if not isinstance(token, str) or not token:
-        raise AdapterError("github_access_denied")
-    repo = RepositoryRef.model_validate(await api.request("GET", f"/repos/{repository}", token))
-    # The RPC refuses to move a repository from a different organization.
-    return (
-        get_service_client()
-        .rpc(
-            "connect_github_repository",
+    try:
+        installation = await api.request(
+            "GET", f"/repos/{repository}/installation", api.app_token()
+        )
+        installation_id = installation.get("id")
+        if not isinstance(installation_id, int) or installation_id <= 0:
+            raise AdapterError("github_access_denied")
+        token_data = await api.request(
+            "POST",
+            f"/app/installations/{installation_id}/access_tokens",
+            api.app_token(),
             {
-                "p_organization_id": str(organization_id),
-                "p_github_id": repo.id,
-                "p_full_name": repo.full_name,
-                "p_installation_id": installation_id,
-                "p_enable_ai": enable_ai,
+                "repositories": [repository.split("/")[1]],
+                "permissions": {"contents": "read", "pull_requests": "read"},
             },
         )
-        .execute()
-        .data
-    )
+        token = token_data.get("token")
+        if not isinstance(token, str) or not token:
+            raise AdapterError("github_access_denied")
+        repo = RepositoryRef.model_validate(
+            await api.request("GET", f"/repos/{repository}", token)
+        )
+        # The RPC refuses to move a repository from a different organization.
+        return (
+            get_service_client()
+            .rpc(
+                "connect_github_repository",
+                {
+                    "p_organization_id": str(organization_id),
+                    "p_github_id": repo.id,
+                    "p_full_name": repo.full_name,
+                    "p_installation_id": installation_id,
+                    "p_enable_ai": enable_ai,
+                },
+            )
+            .execute()
+            .data
+        )
+    finally:
+        await api.aclose()
 
 
 def main():

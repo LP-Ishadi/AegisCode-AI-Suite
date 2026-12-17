@@ -3,8 +3,10 @@
 import argparse
 import asyncio
 import logging
+import random
+import time
 
-from httpx import HTTPError
+from httpx import ConnectError, ConnectTimeout, HTTPError, PoolTimeout, TransportError
 from pydantic import ValidationError
 
 from app.core.config import get_settings
@@ -23,59 +25,78 @@ from app.services.scan_pipeline import (
 )
 
 logger = logging.getLogger(__name__)
+QUEUE_RPC_ATTEMPTS = 3
+QUEUE_RETRY_BASE_SECONDS = 0.5
+QUEUE_PRE_SEND_ERRORS = (ConnectError, ConnectTimeout, PoolTimeout)
 
 
 class ScanQueue:
+    def __init__(self, client=None, *, sleep=time.sleep, jitter=None):
+        self.client = client or get_service_client()
+        self.sleep = sleep
+        self.jitter = jitter or (lambda: random.uniform(0, 0.25))
+
+    def rpc(self, name: str, payload: dict | None = None, *, replay_safe=False):
+        """Retry transport failures only when replay cannot duplicate mutable work."""
+        for attempt in range(QUEUE_RPC_ATTEMPTS):
+            try:
+                query = (
+                    self.client.rpc(name, payload)
+                    if payload is not None
+                    else self.client.rpc(name)
+                )
+                return query.execute().data
+            except TransportError as exc:
+                can_retry = isinstance(exc, QUEUE_PRE_SEND_ERRORS) or replay_safe
+                if not can_retry or attempt + 1 >= QUEUE_RPC_ATTEMPTS:
+                    raise
+                delay = QUEUE_RETRY_BASE_SECONDS * (2**attempt) + self.jitter()
+                logger.info(
+                    "Queue RPC retrying operation=%s attempt=%s reason=%s delay=%.2f",
+                    name,
+                    attempt + 2,
+                    type(exc).__name__,
+                    delay,
+                )
+                self.sleep(delay)
+        raise RuntimeError("Queue RPC retry loop exhausted")
+
     def claim(self) -> dict | None:
-        return get_service_client().rpc("claim_scan_job").execute().data
+        return self.rpc("claim_scan_job")
 
     def load_scanner_checkpoint(
         self, job_id: str, lease_token: str, commit_sha: str
     ) -> ScannerStageCheckpoint | None:
-        data = (
-            get_service_client()
-            .rpc(
-                "get_scanner_stage_checkpoint",
-                {
-                    "p_job_id": job_id,
-                    "p_lease_token": lease_token,
-                    "p_commit_sha": commit_sha,
-                },
-            )
-            .execute()
-            .data
+        data = self.rpc(
+            "get_scanner_stage_checkpoint",
+            {
+                "p_job_id": job_id,
+                "p_lease_token": lease_token,
+                "p_commit_sha": commit_sha,
+            },
+            replay_safe=True,
         )
         return ScannerStageCheckpoint.model_validate(data) if data is not None else None
 
     def save_scanner_checkpoint(
         self, job_id: str, lease_token: str, checkpoint: ScannerStageCheckpoint
     ) -> bool:
-        return (
-            get_service_client()
-            .rpc(
-                "put_scanner_stage_checkpoint",
-                {
-                    "p_job_id": job_id,
-                    "p_lease_token": lease_token,
-                    "p_checkpoint": checkpoint.model_dump(mode="json"),
-                },
-            )
-            .execute()
-            .data
-            is True
-        )
+        return self.rpc(
+            "put_scanner_stage_checkpoint",
+            {
+                "p_job_id": job_id,
+                "p_lease_token": lease_token,
+                "p_checkpoint": checkpoint.model_dump(mode="json"),
+            },
+            replay_safe=True,
+        ) is True
 
     def clear_scanner_checkpoint(self, job_id: str, commit_sha: str) -> bool:
-        return (
-            get_service_client()
-            .rpc(
-                "clear_scanner_stage_checkpoint",
-                {"p_job_id": job_id, "p_commit_sha": commit_sha},
-            )
-            .execute()
-            .data
-            is True
-        )
+        return self.rpc(
+            "clear_scanner_stage_checkpoint",
+            {"p_job_id": job_id, "p_commit_sha": commit_sha},
+            replay_safe=True,
+        ) is True
 
     def finish(
         self,
@@ -87,39 +108,42 @@ class ScanQueue:
         error: str | None = None,
         retryable: bool = False,
     ) -> bool:
-        accepted = (
-            get_service_client()
-            .rpc(
-                "finish_scan_job_v3",
-                {
-                    "p_job_id": job_id,
-                    "p_lease_token": lease_token,
-                    "p_findings": [f.model_dump(mode="json") for f in result.findings]
-                    if result and error is None
-                    else [],
-                    "p_engine_version": result.engine_version if result and error is None else None,
-                    "p_error_code": error,
-                    "p_retryable": retryable,
-                    "p_review_mode": result.review_mode.value
-                    if result and error is None else "scanner_only",
-                    "p_coverage": [coverage_payload(item) for item in result.coverage]
-                    if result and error is None else [coverage_payload(failure_coverage(
-                        commit_sha, error or "engine_error", pending=retryable
-                    ))],
-                },
-            )
-            .execute()
-            .data
-            is True
-        )
+        accepted = self.rpc(
+            "finish_scan_job_v3",
+            {
+                "p_job_id": job_id,
+                "p_lease_token": lease_token,
+                "p_findings": [f.model_dump(mode="json") for f in result.findings]
+                if result and error is None
+                else [],
+                "p_engine_version": result.engine_version
+                if result and error is None
+                else None,
+                "p_error_code": error,
+                "p_retryable": retryable,
+                "p_review_mode": result.review_mode.value
+                if result and error is None
+                else "scanner_only",
+                "p_coverage": [coverage_payload(item) for item in result.coverage]
+                if result and error is None
+                else [
+                    coverage_payload(
+                        failure_coverage(
+                            commit_sha, error or "engine_error", pending=retryable
+                        )
+                    )
+                ],
+            },
+        ) is True
         if accepted and result and error is None and result.context_graph:
             # Graph hints are optional. A failed metadata write never changes
             # the authoritative scan result or its coverage record.
             try:
-                saved = get_service_client().rpc(
+                saved = self.rpc(
                     "put_scan_context_graph",
                     {"p_job_id": job_id, "p_graph": result.context_graph},
-                ).execute().data
+                    replay_safe=True,
+                )
                 if saved is not True:
                     logger.warning("Graph hints were not accepted for completed scan")
             except Exception:
