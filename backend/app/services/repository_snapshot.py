@@ -14,6 +14,7 @@ from app.services.adapter_errors import AdapterError
 from app.services.github_source import GitHubAPI, authorize_repository
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
+SNAPSHOT_BLOB_CONCURRENCY = 3
 logger = logging.getLogger(__name__)
 
 
@@ -84,7 +85,9 @@ class RepositorySnapshotProvider:
             blobs.append((path, sha, size))
         if not blobs:
             raise AdapterError("source_incomplete")
-        semaphore = asyncio.Semaphore(8)
+        # A small fan-out avoids saturating slower links while still overlapping
+        # GitHub latency. GitHubAPI retries each immutable blob independently.
+        semaphore = asyncio.Semaphore(SNAPSHOT_BLOB_CONCURRENCY)
 
         async def write_blob(path: str, sha: str, size: int):
             async with semaphore:

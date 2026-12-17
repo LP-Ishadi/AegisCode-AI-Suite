@@ -1,6 +1,7 @@
 """Authenticated operator interface for human-mediated LLM reviews."""
 
 import asyncio
+import inspect
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
@@ -198,6 +199,7 @@ async def submit_response(review_id: UUID, submission: Submission, user: Authent
         raise HTTPException(409, "Review has already advanced; refresh the page")
     if submission.step >= 19 and submission.response.kind == "tool":
         raise HTTPException(422, "Tool limit reached; submit final findings")
+    tools = None
     try:
         metadata = await asyncio.to_thread(metadata_for_scan, UUID(review["scan_id"]))
         tools = RepositoryTools(metadata)
@@ -275,6 +277,11 @@ async def submit_response(review_id: UUID, submission: Submission, user: Authent
         raise HTTPException(422, f"GitHub data unavailable: {exc.code}") from exc
     except (APIError, HTTPError) as exc:
         raise HTTPException(503, "Review could not be advanced") from exc
+    finally:
+        if tools is not None:
+            closing = tools.aclose()
+            if inspect.isawaitable(closing):
+                await closing
     if not accepted:
         raise HTTPException(409, "Review has already advanced; refresh the page")
     return {

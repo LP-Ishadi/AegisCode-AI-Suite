@@ -1,11 +1,13 @@
-"""Stateless clients. Never attach user sessions to a shared service-role client."""
+"""User-scoped clients and one reusable session-free service-role client."""
+
+from functools import lru_cache
 
 from fastapi import HTTPException
 from supabase import Client, ClientOptions, create_client
 
 from app.core.config import get_settings
 
-SERVICE_POSTGREST_TIMEOUT = 20
+SERVICE_POSTGREST_TIMEOUT = 45
 
 
 def get_supabase_client(access_token: str | None = None) -> Client:
@@ -25,6 +27,7 @@ def get_supabase_client(access_token: str | None = None) -> Client:
     )
 
 
+@lru_cache(maxsize=1)
 def get_service_client() -> Client:
     """Trusted workers/webhook RPCs only; never use in user-authenticated routes."""
     settings = get_settings()

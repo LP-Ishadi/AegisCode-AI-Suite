@@ -281,6 +281,9 @@ class RepositoryTools:
     async def ready(self):
         self.token = await self.api.installation_token(self.metadata)
 
+    async def aclose(self):
+        await self.api.aclose()
+
     async def list_files(self) -> list[str]:
         if self.paths is None:
             data = await self.api.request(
@@ -573,12 +576,17 @@ async def initial_prompt(
     scanner_status: str = "completed",
     graph_result: dict | None = None,
 ) -> dict:
-    source = await GitHubSourceProvider().fetch(metadata)
+    provider = GitHubSourceProvider()
     tools = RepositoryTools(metadata)
-    await tools.ready()
-    return await prepared_prompt(
-        metadata, source, tools, scanner_findings, scanner_status, graph_result
-    )
+    try:
+        source = await provider.fetch(metadata)
+        await tools.ready()
+        return await prepared_prompt(
+            metadata, source, tools, scanner_findings, scanner_status, graph_result
+        )
+    finally:
+        await provider.api.aclose()
+        await tools.aclose()
 
 
 async def checked_findings(

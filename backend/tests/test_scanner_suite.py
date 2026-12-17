@@ -106,6 +106,49 @@ class ScannerTests(unittest.TestCase):
         with self.assertRaises(AdapterError):
             asyncio.run(provider.fetch_into(metadata, self.root))
 
+    def test_snapshot_bounds_blob_download_concurrency_for_slow_links(self):
+        metadata = ScanMetadata.model_construct(
+            github_repository_id=10,
+            installation_id=20,
+            repository_full_name="owner/repo",
+            commit_sha="a" * 40,
+        )
+        provider = RepositorySnapshotProvider(authorize=lambda _: {})
+        active = 0
+        peak = 0
+
+        async def request(method, path, token):
+            nonlocal active, peak
+            if path == "/repositories/10":
+                return {"id": 10, "full_name": "owner/repo"}
+            if "/git/trees/" in path:
+                return {
+                    "truncated": False,
+                    "tree": [
+                        {
+                            "path": f"file-{number}.txt",
+                            "type": "blob",
+                            "mode": "100644",
+                            "sha": f"{number:040x}",
+                            "size": 1,
+                        }
+                        for number in range(1, 7)
+                    ],
+                }
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return {"encoding": "base64", "content": base64.b64encode(b"x").decode()}
+
+        provider.api.installation_token = lambda _: asyncio.sleep(0, result="token")
+        provider.api.request = request
+
+        snapshot = asyncio.run(provider.fetch_into(metadata, self.root))
+
+        self.assertEqual(len(snapshot.paths), 6)
+        self.assertEqual(peak, 3)
+
     def test_secret_value_is_not_persisted_in_finding(self):
         item = {
             "DetectorName": "Generic",

@@ -196,7 +196,17 @@ for a running/completed scan or an older revision. Never manually reset a runnin
   exceeds bounds; commits are paginated; or a patch is binary, missing, truncated or
   unsupported. No partial review is reported as clean.
 - `invalid_ai_output`: refusal, incomplete response or findings outside supplied paths/lines.
-- `upstream_unavailable` / `timeout`: retryable network/provider error, up to three attempts.
+- `upstream_unavailable` / `timeout`: retryable network/provider error. GitHub and Groq
+  requests make at most three bounded attempts before the durable job-level retry.
+
+The worker reuses keep-alive clients for GitHub and Supabase. GitHub requests use
+separate 15-second connect and 45-second read timeouts, exponential backoff with small
+jitter, and bounded `Retry-After` handling. Snapshot downloads use at most three
+concurrent immutable blob requests so a slow link is less likely to be saturated.
+Groq retries connection failures, 429 responses, and temporary 5xx responses at most
+three times. Replay-safe checkpoint and metadata RPCs retry transport failures; a job
+claim is not replayed after an ambiguous response because that could lease two jobs.
+All work remains subject to the 240-second worker deadline and five-minute database lease.
 
 This is bounded **changed-code and related-context review**, not full-repository SAST. Comparisons with more than
 100 commits, more than the configured file limit, missing/rename-only patches, or over
