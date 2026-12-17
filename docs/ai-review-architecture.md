@@ -261,10 +261,14 @@ backend and worker.
    bounded candidate findings are carried to the final structured request, and
    subsequent tool requests omit the diff. Every Groq request is counted with the
    GPT-OSS tokenizer, including tool or final-schema input and reserved output,
-   and is rejected locally when it exceeds the safe request budget. A rolling
-   8,000-token, 60-second worker window controls TPM bursts and reconciles reserved
-   output against reported actual usage. AI batch checkpoints and cross-process
-   quota coordination remain part of later orchestration work.
+   and is rejected locally when it exceeds the safe request budget. A continuously
+   refilling 8,000-token worker bucket controls TPM bursts, synchronizes remaining
+   capacity and reset timing from Groq response headers, and reconciles reserved output
+   against reported actual usage. Cumulative local quota waiting is capped at 90 seconds
+   per review. A strict-final HTTP 400 receives one JSON-object fallback whose response
+   must still pass the same local schema; provider 400/422 responses are classified as
+   invalid output rather than configuration errors. AI batch checkpoints and
+   cross-process quota coordination remain part of later orchestration work.
    Network reliability now uses reusable GitHub and Supabase clients, at most three
    GitHub/Groq attempts with exponential backoff, bounded `Retry-After`, longer GitHub
    read timeouts, and a three-blob snapshot fan-out for slower links. Queue RPC retries
