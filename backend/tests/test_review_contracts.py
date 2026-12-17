@@ -122,7 +122,10 @@ def test_worker_uses_versioned_rpc_and_persists_review_mode():
     assert name == "finish_scan_job_v3"
     assert payload["p_review_mode"] == "automated"
     assert payload["p_findings"][0]["origin"] == "ai"
-    assert client.rpc.call_args_list[-1].args[0] == "clear_scanner_stage_checkpoint"
+    assert [call.args[0] for call in client.rpc.call_args_list[-2:]] == [
+        "clear_scanner_stage_checkpoint",
+        "clear_ai_stage_checkpoint",
+    ]
 
 
 def test_worker_persists_failure_coverage_when_result_is_incomplete():
@@ -131,8 +134,11 @@ def test_worker_persists_failure_coverage_when_result_is_incomplete():
     incomplete = ScanResult(findings=[], engine_version="test", coverage=[])
     with patch("app.workers.scan_worker.get_service_client", return_value=client):
         assert ScanQueue().finish(
-            "job", "lease", commit_sha="a" * 40,
-            result=incomplete, error="source_incomplete",
+            "job",
+            "lease",
+            commit_sha="a" * 40,
+            result=incomplete,
+            error="source_incomplete",
         )
     _, payload = client.rpc.call_args.args
     assert payload["p_findings"] == []
@@ -185,3 +191,19 @@ def test_queue_retries_replay_safe_checkpoint_read():
     assert queue.load_scanner_checkpoint("job", "lease", "a" * 40) is None
     assert client.rpc.call_count == 2
     sleep.assert_called_once_with(0.5)
+
+
+def test_queue_uses_dedicated_ai_checkpoint_and_continuation_rpcs():
+    client = MagicMock()
+    client.rpc.return_value.execute.return_value.data = True
+    queue = ScanQueue(client=client)
+
+    assert queue.continue_ai("job", "lease", "a" * 40)
+    assert client.rpc.call_args.args == (
+        "continue_ai_scan_job",
+        {
+            "p_job_id": "job",
+            "p_lease_token": "lease",
+            "p_commit_sha": "a" * 40,
+        },
+    )

@@ -18,6 +18,7 @@ from app.models.dispatch import (
     SourceBundle,
 )
 from app.models.schemas import CoverageStatus, ReviewCoverage, ReviewMode
+from app.services.adapter_errors import ScanContinuation
 from app.services.dispatch_service import DispatchUnavailable, RepositoryNotConnected
 from app.services.scan_pipeline import (
     AIScanEngine,
@@ -124,6 +125,9 @@ def queue():
                 "payload": metadata().model_dump(mode="json"),
             }
         ),
+        load_ai_checkpoint=Mock(return_value=None),
+        save_ai_checkpoint=Mock(return_value=True),
+        continue_ai=Mock(return_value=True),
         finish=Mock(return_value=True),
     )
 
@@ -179,9 +183,9 @@ def test_worker_timeout_retries():
 
 def test_worker_rejects_clean_result_without_coverage():
     jobs = queue()
-    pipeline = SimpleNamespace(run=AsyncMock(return_value=ScanResult(
-        findings=[], engine_version="test-engine"
-    )))
+    pipeline = SimpleNamespace(
+        run=AsyncMock(return_value=ScanResult(findings=[], engine_version="test-engine"))
+    )
     asyncio.run(process_one(jobs, pipeline))
     assert jobs.finish.call_args.kwargs["error"] == "source_incomplete"
 
@@ -199,11 +203,13 @@ def test_worker_loads_checkpoint_for_scanner_pipeline_resume():
     result = ScanResult(
         findings=[],
         engine_version="scanner-test",
-        coverage=[ReviewCoverage(
-            mode=ReviewMode.scanner_only,
-            status=CoverageStatus.complete,
-            commit_sha="a" * 40,
-        )],
+        coverage=[
+            ReviewCoverage(
+                mode=ReviewMode.scanner_only,
+                status=CoverageStatus.complete,
+                commit_sha="a" * 40,
+            )
+        ],
     )
     pipeline = ScannerPipeline.__new__(ScannerPipeline)
     pipeline.run = AsyncMock(return_value=result)
@@ -211,13 +217,28 @@ def test_worker_loads_checkpoint_for_scanner_pipeline_resume():
     assert asyncio.run(process_one(jobs, pipeline))
 
     raw = jobs.claim.return_value
-    jobs.load_scanner_checkpoint.assert_called_once_with(
-        raw["id"], raw["lease_token"], "a" * 40
-    )
+    jobs.load_scanner_checkpoint.assert_called_once_with(raw["id"], raw["lease_token"], "a" * 40)
     assert pipeline.run.await_args.kwargs["scanner_checkpoint"] == checkpoint
     assert callable(pipeline.run.await_args.kwargs["checkpoint_writer"])
+    assert pipeline.run.await_args.kwargs["ai_checkpoint"] is None
+    assert callable(pipeline.run.await_args.kwargs["ai_checkpoint_writer"])
+    assert pipeline.run.await_args.kwargs["deadline"] > 0
     jobs.save_scanner_checkpoint.assert_not_called()
     assert jobs.finish.call_args.kwargs["error"] is None
+
+
+def test_worker_yields_checkpointed_ai_without_finishing_as_failure():
+    jobs = queue()
+    jobs.load_scanner_checkpoint = Mock(return_value=None)
+    jobs.save_scanner_checkpoint = Mock(return_value=True)
+    pipeline = ScannerPipeline.__new__(ScannerPipeline)
+    pipeline.run = AsyncMock(side_effect=ScanContinuation)
+
+    assert asyncio.run(process_one(jobs, pipeline))
+
+    raw = jobs.claim.return_value
+    jobs.continue_ai.assert_called_once_with(raw["id"], raw["lease_token"], "a" * 40)
+    jobs.finish.assert_not_called()
 
 
 def test_idle_worker_does_not_run_engine():

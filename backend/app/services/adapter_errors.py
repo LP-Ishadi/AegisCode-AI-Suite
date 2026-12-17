@@ -6,3 +6,7 @@ class AdapterError(RuntimeError):
         super().__init__(code)
         self.code = code
         self.retryable = retryable
+
+
+class ScanContinuation(RuntimeError):
+    """The current lease yielded after durable forward progress."""

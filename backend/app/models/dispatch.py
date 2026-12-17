@@ -199,3 +199,67 @@ class ScannerStageCheckpoint(StrictModel):
         if len(self.model_dump_json()) > 5_242_880:
             raise ValueError("Checkpoint exceeds its bounded size")
         return self
+
+
+class AIResumeToolCall(StrictModel):
+    name: Literal["list_files", "list_special_files", "read_file"]
+    path: str | None = Field(default=None, min_length=1, max_length=1024)
+    start_line: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def valid_arguments(self):
+        if self.name == "read_file":
+            if self.path is None or self.path.startswith("/") or "\\" in self.path:
+                raise ValueError("Checkpoint contains an unsafe tool path")
+            if any(part in {"", ".", ".."} for part in self.path.split("/")):
+                raise ValueError("Checkpoint contains an unsafe tool path")
+        elif self.path is not None or self.start_line is not None:
+            raise ValueError("List tools do not take arguments")
+        return self
+
+
+class AIStageCheckpoint(StrictModel):
+    """Bounded Groq progress; full repository source is never persisted."""
+
+    version: Literal["groq-ai-v1"] = "groq-ai-v1"
+    commit_sha: Sha
+    model: str = Field(min_length=1, max_length=100)
+    request_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    next_step: int = Field(ge=0, le=8)
+    next_batch_index: int = Field(ge=0, le=4)
+    tool_phase_complete: bool = False
+    coverage_pending: list[str] = Field(default_factory=list, max_length=1000)
+    read_file_paths: list[str] = Field(default_factory=list, max_length=1000)
+    read_file_ranges: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
+    file_read_completed: bool = False
+    batch_candidates: list[Finding] = Field(default_factory=list, max_length=100)
+    last_tool: AIResumeToolCall | None = None
+    final_findings: list[Finding] | None = Field(default=None, max_length=100)
+
+    @model_validator(mode="after")
+    def valid_progress(self):
+        paths = [*self.coverage_pending, *self.read_file_paths, *self.read_file_ranges]
+        if len(set(paths)) > 2000:
+            raise ValueError("Checkpoint contains too many paths")
+        for path in paths:
+            if (
+                not path
+                or len(path) > 1024
+                or path.startswith("/")
+                or "\\" in path
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+            ):
+                raise ValueError("Checkpoint contains an unsafe path")
+        if sum(len(ranges) for ranges in self.read_file_ranges.values()) > 2000:
+            raise ValueError("Checkpoint contains too many read ranges")
+        if any(
+            left < 1 or right < left
+            for ranges in self.read_file_ranges.values()
+            for left, right in ranges
+        ):
+            raise ValueError("Checkpoint contains an invalid read range")
+        if self.tool_phase_complete and self.next_batch_index < 1:
+            raise ValueError("Completed tool phase must include a processed batch")
+        if len(self.model_dump_json()) > 524_288:
+            raise ValueError("AI checkpoint exceeds its bounded size")
+        return self

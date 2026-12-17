@@ -7,7 +7,13 @@ from tempfile import TemporaryDirectory
 from typing import Awaitable, Callable, Protocol
 
 from app.core.config import get_settings
-from app.models.dispatch import ScanMetadata, ScannerStageCheckpoint, ScanResult, SourceBundle
+from app.models.dispatch import (
+    AIStageCheckpoint,
+    ScanMetadata,
+    ScannerStageCheckpoint,
+    ScanResult,
+    SourceBundle,
+)
 from app.models.schemas import ReviewMode
 from app.services.adapter_errors import AdapterError
 from app.services.ai_scanner import AIScanEngine as AIScanEngine
@@ -42,17 +48,24 @@ class ScanPipeline:
             raise ValueError("Fetched source does not match the queued immutable commit")
         result = ScanResult.model_validate(await self.engine.analyze(metadata, source))
         if not result.coverage:
-            result = result.model_copy(update={
-                "review_mode": ReviewMode.legacy_ai,
-                "coverage": [legacy_diff_coverage(metadata.commit_sha, source.files)],
-            })
+            result = result.model_copy(
+                update={
+                    "review_mode": ReviewMode.legacy_ai,
+                    "coverage": [legacy_diff_coverage(metadata.commit_sha, source.files)],
+                }
+            )
         return result
 
 
 class ScannerPipeline:
     def __init__(
-        self, snapshot=None, scanners=None, source=None, engine=None,
-        graph=None, authorize=authorize_repository
+        self,
+        snapshot=None,
+        scanners=None,
+        source=None,
+        engine=None,
+        graph=None,
+        authorize=authorize_repository,
     ):
         self.snapshot = snapshot or RepositorySnapshotProvider()
         settings = get_settings()
@@ -63,9 +76,14 @@ class ScannerPipeline:
         )
         self.source = source or GitHubSourceProvider()
         self.engine = engine or ContextReviewEngine()
-        self.graph = graph if graph is not None else (
-            RemoteGraph(str(settings.scanner_service_url))
-            if scanners is None and settings.scanner_service_url else None
+        self.graph = (
+            graph
+            if graph is not None
+            else (
+                RemoteGraph(str(settings.scanner_service_url))
+                if scanners is None and settings.scanner_service_url
+                else None
+            )
         )
         self.authorize = authorize
 
@@ -75,6 +93,9 @@ class ScannerPipeline:
         *,
         scanner_checkpoint: ScannerStageCheckpoint | None = None,
         checkpoint_writer: Callable[[ScannerStageCheckpoint], Awaitable[None]] | None = None,
+        ai_checkpoint: AIStageCheckpoint | None = None,
+        ai_checkpoint_writer: Callable[[AIStageCheckpoint], Awaitable[None]] | None = None,
+        deadline: float | None = None,
     ) -> ScanResult:
         settings = get_settings()
         if scanner_checkpoint is not None:
@@ -94,8 +115,7 @@ class ScannerPipeline:
                 snapshot = await self.snapshot.fetch_into(metadata, root)
                 logger.info("Scan stage completed stage=github_snapshot")
                 graph_task = (
-                    asyncio.create_task(self.graph.rank(snapshot, metadata))
-                    if self.graph else None
+                    asyncio.create_task(self.graph.rank(snapshot, metadata)) if self.graph else None
                 )
                 try:
                     result = ScanResult.model_validate(await self.scanners.scan(snapshot))
@@ -125,14 +145,16 @@ class ScannerPipeline:
         findings = list(result.findings)
         engine_version = result.engine_version
         review_mode = ReviewMode.scanner_only
-        coverage = [scanner_coverage(
-            metadata.commit_sha,
-            snapshot_paths,
-            reported_findings=len(result.findings),
-            omitted_findings=result.findings_omitted,
-            image_scans_total=result.image_scans_total,
-            image_scans_omitted=result.image_scans_omitted,
-        )]
+        coverage = [
+            scanner_coverage(
+                metadata.commit_sha,
+                snapshot_paths,
+                reported_findings=len(result.findings),
+                omitted_findings=result.findings_omitted,
+                image_scans_total=result.image_scans_total,
+                image_scans_omitted=result.image_scans_omitted,
+            )
+        ]
         if settings.ai_scanning_enabled:
             repo = await asyncio.to_thread(self.authorize, metadata)
             logger.info("Scan stage completed stage=ai_authorization")
@@ -142,7 +164,13 @@ class ScannerPipeline:
                 if source.commit_sha != metadata.commit_sha:
                     raise ValueError("Fetched AI source does not match the queued commit")
                 ai_result = await self.engine.analyze(
-                    metadata, source, findings, graph_result=graph_result
+                    metadata,
+                    source,
+                    findings,
+                    graph_result=graph_result,
+                    ai_checkpoint=ai_checkpoint,
+                    checkpoint_writer=ai_checkpoint_writer,
+                    deadline=deadline,
                 )
                 logger.info("Scan stage completed stage=ai_review")
                 seen = {(f.rule_id, f.file_path, f.line) for f in findings}
@@ -155,8 +183,10 @@ class ScannerPipeline:
                     raise AdapterError("source_incomplete")
                 coverage.extend(ai_result.coverage)
         return ScanResult(
-            findings=findings, engine_version=engine_version,
-            review_mode=review_mode, coverage=coverage,
+            findings=findings,
+            engine_version=engine_version,
+            review_mode=review_mode,
+            coverage=coverage,
             context_graph=graph_result,
             findings_omitted=result.findings_omitted,
             image_scans_total=result.image_scans_total,
