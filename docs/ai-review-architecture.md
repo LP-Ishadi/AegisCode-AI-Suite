@@ -63,8 +63,9 @@ Groq, and Ollama paths have mocked tests but have not been validated live. The c
 dashboard separates code/dependency findings from referenced Docker image
 advisories. It does not yet show a coverage ledger or separate scanner findings
 from AI-proposed findings. Completed scanner stages are checkpointed by job and
-immutable commit, so provider retries do not rerun mandatory scanners. Individual
-automated AI steps are not yet resumable.
+immutable commit, so provider retries do not rerun mandatory scanners. Groq tool
+batches and validated final output are also checkpointed; OpenAI and Ollama AI
+steps are not yet resumable.
 
 ## Target flow
 
@@ -267,8 +268,13 @@ backend and worker.
    against reported actual usage. Cumulative local quota waiting is capped at 90 seconds
    per review. A strict-final HTTP 400 receives one JSON-object fallback whose response
    must still pass the same local schema; provider 400/422 responses are classified as
-   invalid output rather than configuration errors. AI batch checkpoints and
-   cross-process quota coordination remain part of later orchestration work.
+   invalid output rather than configuration errors. Groq now persists bounded,
+   commit/model/fingerprint-bound progress after each successful batch/tool call.
+   A deadline-aware lease yields through a dedicated continuation RPC, regenerates
+   the last tool result from the immutable commit, and skips completed provider calls.
+   It stores no file bodies, caps state at 512 KiB, expires it after 24 hours, and
+   permits at most eight continuations. Cross-process quota coordination remains
+   part of later orchestration work.
    Network reliability now uses reusable GitHub and Supabase clients, at most three
    GitHub/Groq attempts with exponential backoff, bounded `Retry-After`, longer GitHub
    read timeouts, and a three-blob snapshot fan-out for slower links. Queue RPC retries
@@ -279,8 +285,9 @@ backend and worker.
    exhausted budgets. Preserve the original scanner outcome.
    The scanner-stage checkpoint foundation is implemented: normalized scanner output,
    snapshot paths, and optional bounded graph hints persist for 24 hours and survive
-   lease rotation. It deliberately excludes raw source. AI request/tool checkpoints
-   and separately leased batch orchestration remain planned.
+   lease rotation. It deliberately excludes raw source. Groq request/tool checkpoints
+   and cooperative multi-lease continuation are implemented; separately leased
+   provider-neutral batch orchestration remains planned.
 7. **Dashboard.** Show scanner findings, AI proposals, human triage, coverage,
    and scanner/AI availability separately. Keep Docker image advisories in
    their existing category. A filtered view must not imply absent findings

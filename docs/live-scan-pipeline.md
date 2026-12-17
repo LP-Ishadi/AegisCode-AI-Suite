@@ -84,7 +84,8 @@ enable AI on the repository in step 4:
 The same bounded prompts, file tools, and finding checks apply to each provider.
 Source redaction is best-effort; cloud providers receive potentially proprietary
 code. OpenAI requests set `store=False`, which does not promise zero provider
-retention. The automated loop is not yet a resumable AI job. OpenAI and Ollama
+retention. Groq reviews checkpoint bounded progress after each successful tool/batch
+call; OpenAI and Ollama reviews are not yet resumable. OpenAI and Ollama
 allow at most five model steps; Groq allows at most eight so bounded diff batches
 can still be followed by required file reads. Groq parses the redacted comparison
 into complete file/hunk units and greedily packs them into at most four
@@ -104,6 +105,12 @@ the bucket to exceed the built-in safe ceiling. Reported actual usage refunds un
 reserved output capacity. Local token waits are capped at 90 cumulative seconds per
 review so they cannot consume the whole worker deadline. The tokenizer vocabulary is
 cached in the worker image, so preflight needs no runtime network access.
+When the next Groq request cannot safely finish within the current 240-second work
+deadline or local wait allowance, the worker persists the next step, batch index,
+candidate findings, and file-read accounting, then cooperatively requeues the job.
+The next lease regenerates the last tool result from the immutable commit and skips
+completed provider calls. Full file bodies are not stored. Continuations are capped
+at eight to prevent an indefinitely queued review.
 The separate worker runs Semgrep, Trivy, and
 TruffleHog when started through Docker Compose; see [scanner suite](scanner-suite.md).
 
@@ -211,7 +218,8 @@ concurrent immutable blob requests so a slow link is less likely to be saturated
 Groq retries connection failures, 429 responses, and temporary 5xx responses at most
 three times. Replay-safe checkpoint and metadata RPCs retry transport failures; a job
 claim is not replayed after an ambiguous response because that could lease two jobs.
-All work remains subject to the 240-second worker deadline and five-minute database lease.
+Each lease remains subject to the 240-second worker deadline and five-minute database
+lease; checkpointed Groq reviews may use multiple bounded leases.
 
 This is bounded **changed-code and related-context review**, not full-repository SAST. Comparisons with more than
 100 commits, more than the configured file limit, missing/rename-only patches, or over
